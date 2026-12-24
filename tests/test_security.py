@@ -1,0 +1,430 @@
+"""
+Security regression test suite verifying all three P0 audit fixes:
+  1. Strict non-pickle binary gradient format & bounds checking (`compression.py`).
+  2. HKDF-SHA256 derivation, explicit authenticated header AAD, ML-DSA-65 signature
+     over `header || nonce || ciphertext`, and replay protection (`pqc_crypto.py`).
+  3. Hardened Flower server verification: trusted public-key registry, derived `cid`,
+     uniform weights immune to inflated `num_examples`, safe empty rounds, and no
+     plaintext keys written to disk (`run_flower_sim.py`).
+"""
+
+import ast
+import base64
+import hashlib
+import os
+import pickle
+import struct
+import unittest
+import zlib
+from pathlib import Path
+
+import numpy as np
+import oqs
+import torch
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+import compression
+import pqc_crypto
+import run_flower_sim
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _b64e(b: bytes) -> str:
+    return base64.b64encode(b).decode("ascii")
+
+
+def _sample_delta() -> dict[str, torch.Tensor]:
+    torch.manual_seed(0)
+    return {
+        "layer1.weight": torch.randn(8, 6, dtype=torch.float32),
+        "layer1.bias": torch.randn(8, dtype=torch.float32),
+    }
+
+
+def _build_raw_binary_layer(
+    name: str,
+    shape: tuple[int, ...],
+    flags: int,
+    scale: float,
+    nnz: int,
+    idx_bytes: bytes,
+    val_bytes: bytes,
+    magic: bytes = compression.MAGIC_COMPRESSED,
+    version: int = compression.FORMAT_VERSION,
+) -> bytes:
+    name_b = name.encode("utf-8")
+    body = (
+        struct.pack("!4sBH", magic, version, 1)
+        + struct.pack("!H", len(name_b))
+        + name_b
+        + struct.pack("!BB", flags, len(shape))
+        + struct.pack(f"!{len(shape)}I", *shape)
+        + struct.pack("!fI", float(scale), nnz)
+        + idx_bytes
+        + val_bytes
+    )
+    return zlib.compress(body) if magic == compression.MAGIC_COMPRESSED else body
+
+
+class _EvilPickle:
+    executed = False
+
+    def __reduce__(self):
+        # Attempt to flip the class flag during unpickling.
+        return (_mark_executed, ())
+
+
+def _mark_executed():
+    _EvilPickle.executed = True
+    return "pwned"
+
+
+class TestCompressionSecurity(unittest.TestCase):
+    def test_no_pickle_import_in_compression(self):
+        src = (REPO_ROOT / "compression.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotEqual(alias.name, "pickle")
+            elif isinstance(node, ast.ImportFrom):
+                self.assertNotEqual(node.module, "pickle")
+
+    def test_valid_round_trips(self):
+        delta = _sample_delta()
+        shapes = {k: tuple(v.shape) for k, v in delta.items()}
+
+        # Top-K + INT8
+        c_blob = compression.compress_gradients(delta, top_k_ratio=0.25, quantize_int8=True)
+        out = compression.decompress_gradients(c_blob, expected_shapes=shapes)
+        self.assertEqual(set(out.keys()), set(delta.keys()))
+        for k in delta:
+            self.assertEqual(tuple(out[k].shape), shapes[k])
+            self.assertTrue(torch.all(torch.isfinite(out[k])))
+
+        # Raw Float32
+        r_blob = compression.serialize_raw_gradients(delta)
+        out_raw = compression.decompress_gradients(r_blob, expected_shapes=shapes)
+        for k in delta:
+            torch.testing.assert_close(out_raw[k], delta[k])
+
+    def test_crafted_pickle_rejected_without_execution(self):
+        _EvilPickle.executed = False
+        raw_evil = pickle.dumps(_EvilPickle())
+        with self.assertRaises(ValueError):
+            compression.decompress_gradients(raw_evil)
+        self.assertFalse(_EvilPickle.executed)
+
+        zlib_evil = zlib.compress(raw_evil)
+        with self.assertRaises(ValueError):
+            compression.decompress_gradients(zlib_evil)
+        self.assertFalse(_EvilPickle.executed)
+
+    def test_oversized_compressed_and_zip_bomb_rejected(self):
+        small_blob = compression.compress_gradients(_sample_delta(), top_k_ratio=0.2, quantize_int8=True)
+        with self.assertRaises(ValueError):
+            compression.decompress_gradients(small_blob, max_compressed_bytes=len(small_blob) - 1)
+
+        bomb = zlib.compress(b"\x00" * (2 * 1024 * 1024), level=9)
+        self.assertLess(len(bomb), 10_000)
+        with self.assertRaises(ValueError):
+            compression.decompress_gradients(bomb, max_decompressed_bytes=64 * 1024)
+
+    def test_out_of_bounds_and_duplicate_indices_rejected(self):
+        oob_idx = np.array([0, 12], dtype="<u2").tobytes()  # numel=10 -> index 12 is OOB
+        vals = np.array([1, 2], dtype="<i1").tobytes()
+        flags = compression.FLAG_QUANTIZED | compression.FLAG_SPARSE | compression.FLAG_IDX_UINT16
+        blob_oob = _build_raw_binary_layer("w", (10,), flags, 0.1, 2, oob_idx, vals)
+        with self.assertRaises(ValueError):
+            compression.decompress_gradients(blob_oob)
+
+        dup_idx = np.array([3, 3], dtype="<u2").tobytes()
+        blob_dup = _build_raw_binary_layer("w", (10,), flags, 0.1, 2, dup_idx, vals)
+        with self.assertRaises(ValueError):
+            compression.decompress_gradients(blob_dup)
+
+    def test_non_finite_values_and_bad_scale_rejected(self):
+        nan_vals = np.array([0.0, float("nan"), 1.0, 2.0], dtype="<f4").tobytes()
+        blob_nan = _build_raw_binary_layer("w", (4,), 0, 1.0, 4, b"", nan_vals)
+        with self.assertRaises(ValueError):
+            compression.decompress_gradients(blob_nan)
+
+        inf_vals = np.array([0.0, float("inf"), 1.0, 2.0], dtype="<f4").tobytes()
+        blob_inf = _build_raw_binary_layer("w", (4,), 0, 1.0, 4, b"", inf_vals)
+        with self.assertRaises(ValueError):
+            compression.decompress_gradients(blob_inf)
+
+        q_vals = np.array([1, 2, 3, 4], dtype="<i1").tobytes()
+        blob_bad_scale = _build_raw_binary_layer("w", (4,), compression.FLAG_QUANTIZED, float("nan"), 4, b"", q_vals)
+        with self.assertRaises(ValueError):
+            compression.decompress_gradients(blob_bad_scale)
+
+    def test_shape_mismatch_and_trailing_bytes_rejected(self):
+        delta = _sample_delta()
+        blob = compression.compress_gradients(delta, top_k_ratio=0.5, quantize_int8=True)
+        with self.assertRaises(ValueError):
+            compression.decompress_gradients(blob, expected_shapes={"layer1.weight": (2, 2), "layer1.bias": (8,)})
+
+        raw = zlib.decompress(blob) + b"\xde\xad"
+        with self.assertRaises(ValueError):
+            compression.decompress_gradients(zlib.compress(raw))
+
+
+class TestCryptoSecurity(unittest.TestCase):
+    def test_hkdf_derivation_properties(self):
+        secret = b"\x11" * 32
+        k1 = pqc_crypto.derive_session_key(secret, kem_alg="ML-KEM-768", protocol_version=1, key_epoch=1)
+        k2 = pqc_crypto.derive_session_key(secret, kem_alg="ML-KEM-768", protocol_version=1, key_epoch=2)
+        k1_again = pqc_crypto.derive_session_key(secret, kem_alg="ML-KEM-768", protocol_version=1, key_epoch=1)
+        self.assertEqual(len(k1), 32)
+        self.assertEqual(k1, k1_again)
+        self.assertNotEqual(k1, secret)
+        self.assertNotEqual(k1, k2)
+
+    def test_round_trip_both_aead_ciphers(self):
+        model_hash = hashlib.sha256(b"model-v1").digest()
+        for cipher in ("AES-256-GCM", "ChaCha20-Poly1305"):
+            mgr = pqc_crypto.PQCSessionManager(kem_alg="ML-KEM-768", cipher_alg=cipher, client_id="client-7")
+            res = mgr.encrypt_payload(b"secret-gradient", round_num=3, model_hash=model_hash)
+            self.assertEqual(res["packet_bytes"], res["header_bytes"] + res["nonce"] + res["ciphertext"])
+            plain = mgr.decrypt_payload(
+                res["packet_bytes"],
+                expected_client_id="client-7",
+                expected_round=3,
+                expected_model_hash=model_hash,
+                expected_key_epoch=res["key_epoch"],
+                expected_kem_ct_hash=res["kem_ciphertext_hash"],
+            )
+            self.assertEqual(plain, b"secret-gradient")
+
+    def test_replay_rejected_and_tampered_packet_does_not_poison_cache(self):
+        mgr = pqc_crypto.PQCSessionManager(kem_alg="ML-KEM-768", client_id="client-0")
+        model_hash = hashlib.sha256(b"m").digest()
+        res = mgr.encrypt_payload(b"update-1", round_num=1, model_hash=model_hash)
+        pkt = res["packet_bytes"]
+
+        # Flip last byte of ciphertext -> fails AEAD authentication.
+        tampered = pkt[:-1] + bytes([pkt[-1] ^ 0x01])
+        with self.assertRaises(ValueError):
+            mgr.decrypt_payload(tampered)
+
+        # Original valid packet MUST still succeed once (cache wasn't poisoned).
+        self.assertEqual(mgr.decrypt_payload(pkt), b"update-1")
+
+        # Replaying the exact same valid packet MUST be rejected.
+        with self.assertRaises(ValueError):
+            mgr.decrypt_payload(pkt)
+
+    def test_header_field_flipping_fails_aead_and_mldsa_signature(self):
+        mgr = pqc_crypto.PQCSessionManager(kem_alg="ML-KEM-768", client_id="client-2")
+        signer = pqc_crypto.MLDSASigner("ML-DSA-65")
+        model_hash = hashlib.sha256(b"global-model").digest()
+        res = mgr.encrypt_payload(b"payload-xyz", round_num=4, model_hash=model_hash)
+        sig, _ = signer.sign_packet(res["header_bytes"], res["nonce"], res["ciphertext"])
+
+        ok, _ = pqc_crypto.MLDSASigner.verify_packet(
+            res["header_bytes"], res["nonce"], res["ciphertext"], sig, signer.public_key
+        )
+        self.assertTrue(ok)
+
+        orig_hdr = res["header"]
+        tampered_headers = [
+            pqc_crypto.PacketHeader(
+                orig_hdr.version, orig_hdr.client_id, orig_hdr.round + 1,
+                orig_hdr.model_hash, orig_hdr.key_epoch, orig_hdr.kem_ciphertext_hash,
+            ),
+            pqc_crypto.PacketHeader(
+                orig_hdr.version, "client-9", orig_hdr.round,
+                orig_hdr.model_hash, orig_hdr.key_epoch, orig_hdr.kem_ciphertext_hash,
+            ),
+            pqc_crypto.PacketHeader(
+                orig_hdr.version, orig_hdr.client_id, orig_hdr.round,
+                hashlib.sha256(b"other-model").digest(), orig_hdr.key_epoch, orig_hdr.kem_ciphertext_hash,
+            ),
+            pqc_crypto.PacketHeader(
+                orig_hdr.version, orig_hdr.client_id, orig_hdr.round,
+                orig_hdr.model_hash, orig_hdr.key_epoch + 1, orig_hdr.kem_ciphertext_hash,
+            ),
+        ]
+
+        for bad_hdr in tampered_headers:
+            bad_hb = bad_hdr.to_bytes()
+            bad_pkt = bad_hb + res["nonce"] + res["ciphertext"]
+            with self.assertRaises(ValueError):
+                mgr.decrypt_payload(bad_pkt)
+            bad_ok, _ = pqc_crypto.MLDSASigner.verify_packet(
+                bad_hb, res["nonce"], res["ciphertext"], sig, signer.public_key
+            )
+            self.assertFalse(bad_ok)
+
+        # Flipping nonce also fails AEAD and signature verification.
+        bad_nonce = bytes([res["nonce"][0] ^ 0xFF]) + res["nonce"][1:]
+        with self.assertRaises(ValueError):
+            mgr.decrypt_payload(res["header_bytes"] + bad_nonce + res["ciphertext"])
+        bad_ok, _ = pqc_crypto.MLDSASigner.verify_packet(
+            res["header_bytes"], bad_nonce, res["ciphertext"], sig, signer.public_key
+        )
+        self.assertFalse(bad_ok)
+
+
+class TestFlowerSecurity(unittest.TestCase):
+    def _make_signed_submission(
+        self,
+        *,
+        proxy_cid: str,
+        header_cid: str,
+        sk_bytes: bytes,
+        delta: dict[str, torch.Tensor],
+        server_round: int,
+        key_epoch: int,
+        model_hash: bytes,
+        server_pk: bytes,
+        claimed_cid_meta=None,
+        num_examples: int = 100,
+    ) -> dict:
+        compressed = compression.compress_gradients(delta, top_k_ratio=1.0, quantize_int8=True)
+        client_kem = oqs.KeyEncapsulation(run_flower_sim.KEM_ALG)
+        kem_ct, shared = client_kem.encap_secret(server_pk)
+        kem_ct_hash = hashlib.sha256(kem_ct).digest()
+        sess_key = pqc_crypto.derive_session_key(
+            shared, kem_alg=run_flower_sim.KEM_ALG, protocol_version=1, key_epoch=key_epoch
+        )
+        hdr = pqc_crypto.PacketHeader(
+            version=1,
+            client_id=header_cid,
+            round=server_round,
+            model_hash=model_hash,
+            key_epoch=key_epoch,
+            kem_ciphertext_hash=kem_ct_hash,
+        )
+        hb = hdr.to_bytes()
+        nonce = os.urandom(12)
+        ct = AESGCM(sess_key).encrypt(nonce, compressed, hb)
+        blob = hb + nonce + ct
+        signer = oqs.Signature(run_flower_sim.SIG_ALG, secret_key=sk_bytes)
+        sig = signer.sign(blob)
+        sub = {
+            "proxy_cid": proxy_cid,
+            "packet_b64": _b64e(blob),
+            "sig_b64": _b64e(sig),
+            "kem_ct_b64": _b64e(kem_ct),
+            "num_examples": num_examples,
+        }
+        if claimed_cid_meta is not None:
+            sub["cid"] = claimed_cid_meta
+        return sub
+
+    def test_forged_cid_rejected_and_inflated_num_examples_ignored(self):
+        registry, client_sks = run_flower_sim.provision_client_identities(2)
+        rogue = oqs.Signature(run_flower_sim.SIG_ALG)
+        _ = rogue.generate_keypair()
+        rogue_sk = rogue.export_secret_key()
+
+        model_hash = hashlib.sha256(b"round-1-model").digest()
+        d0 = {"w": torch.full((4, 4), 1.0, dtype=torch.float32)}
+        d1 = {"w": torch.full((4, 4), 3.0, dtype=torch.float32)}
+        d_evil = {"w": torch.full((4, 4), -999.0, dtype=torch.float32)}
+        shapes = {"w": (4, 4)}
+
+        kem_servers = {}
+        pks = {}
+        for p in ("p0", "p1", "p_rogue"):
+            k = oqs.KeyEncapsulation(run_flower_sim.KEM_ALG)
+            pks[p] = k.generate_keypair()
+            kem_servers[p] = k
+
+        # client-0 inflates num_examples to 10**9; client-1 spoofs metadata cid=0 while signing as client-1;
+        # rogue attempts to impersonate client-0 with an unregistered ML-DSA-65 key.
+        subs = [
+            self._make_signed_submission(
+                proxy_cid="p0", header_cid="client-0", sk_bytes=client_sks[0],
+                delta=d0, server_round=1, key_epoch=1, model_hash=model_hash,
+                server_pk=pks["p0"], claimed_cid_meta=0, num_examples=10**9,
+            ),
+            self._make_signed_submission(
+                proxy_cid="p1", header_cid="client-1", sk_bytes=client_sks[1],
+                delta=d1, server_round=1, key_epoch=1, model_hash=model_hash,
+                server_pk=pks["p1"], claimed_cid_meta=0, num_examples=10,
+            ),
+            self._make_signed_submission(
+                proxy_cid="p_rogue", header_cid="client-0", sk_bytes=rogue_sk,
+                delta=d_evil, server_round=1, key_epoch=1, model_hash=model_hash,
+                server_pk=pks["p_rogue"], claimed_cid_meta=0, num_examples=10**9,
+            ),
+        ]
+
+        replay_cache = pqc_crypto.ReplayProtectionCache()
+        deltas, weights, stats = run_flower_sim.verify_and_aggregate_round(
+            server_round=1,
+            expected_model_hash=model_hash,
+            submissions=subs,
+            trusted_registry=registry,
+            kem_servers=kem_servers,
+            session_keys={},
+            replay_cache=replay_cache,
+            expected_shapes=shapes,
+        )
+
+        self.assertEqual(stats["verified"], 2)
+        self.assertEqual(stats["rejected"], 1)
+        # Identity strictly came from verified signature registry entry, ignoring forged metadata cid=0.
+        self.assertEqual(stats["verified_cids"], ["client-0", "client-1"])
+        # Uniform weights: inflated num_examples=10**9 has zero effect.
+        self.assertEqual(weights, [0.5, 0.5])
+        agg = sum(w * d["w"] for w, d in zip(weights, deltas))
+        self.assertTrue(torch.allclose(agg, torch.full((4, 4), 2.0), atol=0.05))
+
+        # Replaying the exact same valid packet must be rejected.
+        d_rep, w_rep, s_rep = run_flower_sim.verify_and_aggregate_round(
+            server_round=1,
+            expected_model_hash=model_hash,
+            submissions=[subs[0]],
+            trusted_registry=registry,
+            kem_servers=kem_servers,
+            session_keys={},
+            replay_cache=replay_cache,
+            expected_shapes=shapes,
+        )
+        self.assertEqual(d_rep, [])
+        self.assertEqual(w_rep, [])
+        self.assertEqual(s_rep["verified"], 0)
+        self.assertEqual(s_rep["rejected"], 1)
+
+    def test_zero_valid_updates_and_stale_model_hash_handled_safely(self):
+        registry, client_sks = run_flower_sim.provision_client_identities(1)
+        k = oqs.KeyEncapsulation(run_flower_sim.KEM_ALG)
+        pk = k.generate_keypair()
+
+        stale_hash = hashlib.sha256(b"old-model").digest()
+        cur_hash = hashlib.sha256(b"new-model").digest()
+        sub = self._make_signed_submission(
+            proxy_cid="p0", header_cid="client-0", sk_bytes=client_sks[0],
+            delta={"w": torch.ones(2, 2)}, server_round=2, key_epoch=1,
+            model_hash=stale_hash, server_pk=pk,
+        )
+
+        deltas, weights, stats = run_flower_sim.verify_and_aggregate_round(
+            server_round=2,
+            expected_model_hash=cur_hash,
+            submissions=[sub],
+            trusted_registry=registry,
+            kem_servers={"p0": k},
+            session_keys={},
+            replay_cache=pqc_crypto.ReplayProtectionCache(),
+            expected_shapes={"w": (2, 2)},
+        )
+        self.assertEqual(deltas, [])
+        self.assertEqual(weights, [])
+        self.assertEqual(stats["verified"], 0)
+        self.assertEqual(stats["rejected"], 1)
+
+    def test_no_key_files_written_in_flower_sim(self):
+        src = (REPO_ROOT / "run_flower_sim.py").read_text(encoding="utf-8")
+        for forbidden in ("mldsa.sk", "mldsa.pk", "session.key", "TemporaryDirectory"):
+            self.assertNotIn(forbidden, src)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
