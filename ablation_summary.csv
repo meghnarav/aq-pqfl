@@ -1,0 +1,5 @@
+Variant,Final Accuracy (%),Total Wire Data (KB),Reduction vs Float32 (%),Avg Update Size (KB),Total 127B MTU Fragments,Total Radio Energy (mJ),Total Crypto Time (ms)
+Float32 (Baseline),89.27,24777.94,0.0,206.48,248808,59835.38,34.06
+Top-K only,89.4,7131.78,71.22,59.43,71655,17232.19,9.68
+INT8 only,89.3,3576.64,85.57,29.81,35968,8649.88,7.79
+Top-K + INT8 (AQ-PQFL),89.46,3484.35,85.94,29.04,35036,8425.76,8.28
