@@ -1,13 +1,102 @@
 """
 Model Gradient Compression (Top-K Sparsification + INT8 Quantization)
 and Constrained IoT Network MTU / Radio Energy Profiler.
+
+Uses a strict, versioned binary format (`struct` + raw little-endian NumPy bytes,
+with optional `zlib` compression and hard decompression limits). No `pickle`.
 """
 
 import math
+import struct
 import zlib
-import pickle
 import numpy as np
 import torch
+
+
+MAGIC_COMPRESSED = b"AQFL"
+MAGIC_RAW = b"AQFR"
+FORMAT_VERSION = 1
+
+FLAG_QUANTIZED = 1 << 0
+FLAG_SPARSE = 1 << 1
+FLAG_IDX_UINT16 = 1 << 2
+
+# Security bounds to prevent decompression bombs and malformed allocations.
+MAX_COMPRESSED_BYTES = 2 * 1024 * 1024       # 2 MiB max input blob
+MAX_DECOMPRESSED_BYTES = 8 * 1024 * 1024     # 8 MiB hard decompressed cap
+MAX_LAYERS = 256
+MAX_NAME_LEN = 256
+MAX_NDIM = 8
+MAX_ELEMENTS_PER_LAYER = 2_000_000
+
+
+def _encode_layers_binary(
+    state_diff: dict,
+    top_k_ratio: float = 0.15,
+    quantize_int8: bool = True,
+    magic: bytes = MAGIC_COMPRESSED,
+) -> bytes:
+    """Encodes a state_dict delta into a strict, non-pickle binary stream."""
+    if not isinstance(state_diff, dict) or len(state_diff) > MAX_LAYERS:
+        raise ValueError(f"state_diff must be a dict with <= {MAX_LAYERS} layers")
+
+    parts = [struct.pack("!4sBH", magic, FORMAT_VERSION, len(state_diff))]
+
+    for name, tensor in state_diff.items():
+        if not isinstance(name, str):
+            raise ValueError("Layer name must be a string")
+        name_bytes = name.encode("utf-8")
+        if len(name_bytes) > MAX_NAME_LEN:
+            raise ValueError(f"Layer name exceeds {MAX_NAME_LEN} bytes: {name}")
+
+        arr = tensor.detach().cpu().numpy().astype(np.float32, copy=False)
+        if not np.all(np.isfinite(arr)):
+            raise ValueError(f"Layer '{name}' contains non-finite values (NaN/Inf)")
+        if arr.ndim < 1 or arr.ndim > MAX_NDIM:
+            raise ValueError(f"Layer '{name}' has unsupported ndim={arr.ndim}")
+
+        flat = arr.reshape(-1)
+        numel = int(flat.size)
+        if numel > MAX_ELEMENTS_PER_LAYER:
+            raise ValueError(f"Layer '{name}' exceeds max element limit ({numel})")
+
+        flags = 0
+        if top_k_ratio < 1.0 and numel > 10:
+            k = max(1, int(numel * top_k_ratio))
+            idx = np.argpartition(np.abs(flat), -k)[-k:]
+            vals = flat[idx]
+            flags |= FLAG_SPARSE
+            if numel <= 65535:
+                idx_bytes = np.asarray(idx, dtype="<u2").tobytes()
+                flags |= FLAG_IDX_UINT16
+            else:
+                idx_bytes = np.asarray(idx, dtype="<u4").tobytes()
+            nnz = int(vals.size)
+        else:
+            idx_bytes = b""
+            vals = flat
+            nnz = numel
+
+        if quantize_int8:
+            flags |= FLAG_QUANTIZED
+            max_val = float(np.max(np.abs(vals))) if vals.size > 0 else 0.0
+            scale = max_val / 127.0 if max_val > 1e-12 else 1.0
+            q_vals = np.clip(np.round(vals / scale), -127, 127).astype("<i1")
+            val_bytes = q_vals.tobytes()
+        else:
+            scale = 1.0
+            val_bytes = np.asarray(vals, dtype="<f4").tobytes()
+
+        parts.append(struct.pack("!H", len(name_bytes)))
+        parts.append(name_bytes)
+        parts.append(struct.pack("!BB", flags, arr.ndim))
+        parts.append(struct.pack(f"!{arr.ndim}I", *arr.shape))
+        parts.append(struct.pack("!fI", float(scale), nnz))
+        if idx_bytes:
+            parts.append(idx_bytes)
+        parts.append(val_bytes)
+
+    return b"".join(parts)
 
 
 def compress_gradients(
@@ -15,73 +104,195 @@ def compress_gradients(
 ) -> bytes:
     """
     Applies Top-K gradient sparsification and symmetric INT8 quantization,
-    then packs into a compact binary stream via zlib.
+    then packs into a strict binary stream compressed with zlib.
     """
-    packed_layers = {}
-
-    for name, tensor in state_diff.items():
-        arr = tensor.detach().cpu().numpy().astype(np.float32)
-        flat = arr.flatten()
-        numel = flat.size
-
-        if top_k_ratio < 1.0 and numel > 10:
-            k = max(1, int(numel * top_k_ratio))
-            idx = np.argpartition(np.abs(flat), -k)[-k:]
-            vals = flat[idx]
-        else:
-            idx = None
-            vals = flat
-
-        if quantize_int8:
-            max_val = float(np.max(np.abs(vals))) if vals.size > 0 else 0.0
-            scale = max_val / 127.0 if max_val > 1e-12 else 1.0
-            q_vals = np.clip(np.round(vals / scale), -127, 127).astype(np.int8)
-            packed_layers[name] = {
-                "shape": arr.shape,
-                "idx": idx.astype(np.uint16) if (idx is not None and numel < 65535) else idx,
-                "vals": q_vals,
-                "scale": scale,
-                "quantized": True,
-            }
-        else:
-            packed_layers[name] = {
-                "shape": arr.shape,
-                "idx": idx,
-                "vals": vals.astype(np.float32),
-                "scale": 1.0,
-                "quantized": False,
-            }
-
-    raw_bytes = pickle.dumps(packed_layers, protocol=pickle.HIGHEST_PROTOCOL)
+    raw_bytes = _encode_layers_binary(
+        state_diff,
+        top_k_ratio=top_k_ratio,
+        quantize_int8=quantize_int8,
+        magic=MAGIC_COMPRESSED,
+    )
     return zlib.compress(raw_bytes, level=6)
 
 
-def decompress_gradients(blob: bytes) -> dict:
-    """Reconstructs float32 state_dict delta tensors from compressed binary payload."""
-    packed_layers = pickle.loads(zlib.decompress(blob))
-    reconstructed = {}
+def serialize_raw_gradients(state_diff: dict) -> bytes:
+    """Baseline uncompressed Float32 serialization using the strict binary format."""
+    return _encode_layers_binary(
+        state_diff,
+        top_k_ratio=1.0,
+        quantize_int8=False,
+        magic=MAGIC_RAW,
+    )
 
-    for name, info in packed_layers.items():
-        vals = info["vals"].astype(np.float32)
-        if info["quantized"]:
-            vals = vals * info["scale"]
 
-        if info["idx"] is not None:
-            flat = np.zeros(int(np.prod(info["shape"])), dtype=np.float32)
-            flat[info["idx"].astype(np.int64)] = vals
-            arr = flat.reshape(info["shape"])
+def _read_exact(buf: bytes, offset: int, size: int, label: str) -> tuple[bytes, int]:
+    if size < 0 or offset + size > len(buf):
+        raise ValueError(f"Truncated binary payload while reading {label}")
+    return buf[offset : offset + size], offset + size
+
+
+def _safe_decompress(
+    blob: bytes,
+    max_compressed_bytes: int,
+    max_decompressed_bytes: int,
+) -> tuple[bytes, bytes]:
+    if not isinstance(blob, (bytes, bytearray)):
+        raise ValueError("Payload must be bytes or bytearray")
+    blob = bytes(blob)
+    if len(blob) < 7:
+        raise ValueError("Payload too short to contain AQ-PQFL header")
+    if len(blob) > max_compressed_bytes:
+        raise ValueError(
+            f"Compressed payload size {len(blob)} exceeds limit {max_compressed_bytes}"
+        )
+
+    if blob[:4] == MAGIC_RAW:
+        if len(blob) > max_decompressed_bytes:
+            raise ValueError(
+                f"Raw payload size {len(blob)} exceeds limit {max_decompressed_bytes}"
+            )
+        return blob, MAGIC_RAW
+
+    # Reject anything that is not a valid bounded zlib stream carrying MAGIC_COMPRESSED.
+    decomp = zlib.decompressobj()
+    try:
+        raw = decomp.decompress(blob, max_length=max_decompressed_bytes + 1)
+        if len(raw) > max_decompressed_bytes or decomp.unconsumed_tail:
+            raise ValueError(
+                f"Decompressed payload exceeds hard limit {max_decompressed_bytes} bytes"
+            )
+        tail = decomp.flush(max_decompressed_bytes + 1 - len(raw))
+        raw += tail
+        if len(raw) > max_decompressed_bytes or not decomp.eof:
+            raise ValueError(
+                f"Decompressed payload invalid or exceeds {max_decompressed_bytes} bytes"
+            )
+    except zlib.error as exc:
+        raise ValueError(f"Invalid compressed gradient stream: {exc}") from exc
+
+    if len(raw) < 7 or raw[:4] != MAGIC_COMPRESSED:
+        raise ValueError("Invalid payload magic (expected AQFL binary format)")
+    return raw, MAGIC_COMPRESSED
+
+
+def decompress_gradients(
+    blob: bytes,
+    *,
+    max_compressed_bytes: int = MAX_COMPRESSED_BYTES,
+    max_decompressed_bytes: int = MAX_DECOMPRESSED_BYTES,
+    expected_shapes: dict[str, tuple[int, ...]] | None = None,
+) -> dict:
+    """
+    Safely reconstructs float32 state_dict delta tensors from the strict binary
+    payload (zlib-compressed `AQFL` or raw `AQFR`). Raises ValueError on any
+    crafted, pickle, oversized, non-finite, out-of-bounds, or malformed input.
+    """
+    raw, expected_magic = _safe_decompress(blob, max_compressed_bytes, max_decompressed_bytes)
+
+    hdr_bytes, offset = _read_exact(raw, 0, 7, "header")
+    magic, version, num_layers = struct.unpack("!4sBH", hdr_bytes)
+    if magic != expected_magic:
+        raise ValueError("Payload magic mismatch")
+    if version != FORMAT_VERSION:
+        raise ValueError(f"Unsupported format version: {version}")
+    if num_layers > MAX_LAYERS:
+        raise ValueError(f"Layer count {num_layers} exceeds limit {MAX_LAYERS}")
+
+    reconstructed: dict[str, torch.Tensor] = {}
+
+    for _ in range(num_layers):
+        name_len_b, offset = _read_exact(raw, offset, 2, "layer name length")
+        (name_len,) = struct.unpack("!H", name_len_b)
+        if name_len == 0 or name_len > MAX_NAME_LEN:
+            raise ValueError(f"Invalid layer name length: {name_len}")
+
+        name_b, offset = _read_exact(raw, offset, name_len, "layer name")
+        try:
+            name = name_b.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("Layer name is not valid UTF-8") from exc
+        if name in reconstructed:
+            raise ValueError(f"Duplicate layer name in payload: {name}")
+
+        meta_b, offset = _read_exact(raw, offset, 2, "layer flags/ndim")
+        flags, ndim = struct.unpack("!BB", meta_b)
+        if flags & ~(FLAG_QUANTIZED | FLAG_SPARSE | FLAG_IDX_UINT16):
+            raise ValueError(f"Unknown layer flags for '{name}': {flags:#x}")
+        if ndim < 1 or ndim > MAX_NDIM:
+            raise ValueError(f"Invalid ndim={ndim} for layer '{name}'")
+
+        shape_b, offset = _read_exact(raw, offset, 4 * ndim, "layer shape")
+        shape = struct.unpack(f"!{ndim}I", shape_b)
+        numel = 1
+        for dim in shape:
+            if dim == 0 or dim > MAX_ELEMENTS_PER_LAYER:
+                raise ValueError(f"Invalid dimension {dim} in shape {shape} for '{name}'")
+            numel *= dim
+            if numel > MAX_ELEMENTS_PER_LAYER:
+                raise ValueError(f"Layer '{name}' exceeds max element limit ({numel})")
+
+        if expected_shapes is not None:
+            if name not in expected_shapes:
+                raise ValueError(f"Unexpected layer '{name}' not in model schema")
+            if tuple(expected_shapes[name]) != shape:
+                raise ValueError(
+                    f"Shape mismatch for '{name}': got {shape}, expected {expected_shapes[name]}"
+                )
+
+        scale_nnz_b, offset = _read_exact(raw, offset, 8, "scale/nnz")
+        scale, nnz = struct.unpack("!fI", scale_nnz_b)
+        if not math.isfinite(scale) or scale <= 0.0:
+            raise ValueError(f"Invalid quantization scale for '{name}': {scale}")
+
+        is_quantized = bool(flags & FLAG_QUANTIZED)
+        is_sparse = bool(flags & FLAG_SPARSE)
+        idx_is_u16 = bool(flags & FLAG_IDX_UINT16)
+
+        if is_sparse:
+            if nnz == 0 or nnz > numel:
+                raise ValueError(f"Invalid sparse nnz={nnz} for '{name}' (numel={numel})")
+            if idx_is_u16 and numel > 65535:
+                raise ValueError(f"uint16 index flag invalid for numel={numel} in '{name}'")
+            idx_dtype = np.dtype("<u2" if idx_is_u16 else "<u4")
+            idx_b, offset = _read_exact(raw, offset, nnz * idx_dtype.itemsize, "sparse indices")
+            idx = np.frombuffer(idx_b, dtype=idx_dtype).astype(np.int64)
+            if np.any(idx >= numel):
+                raise ValueError(f"Out-of-bounds sparse index detected in layer '{name}'")
+            if np.unique(idx).size != idx.size:
+                raise ValueError(f"Duplicate sparse indices detected in layer '{name}'")
         else:
-            arr = vals.reshape(info["shape"])
+            if idx_is_u16:
+                raise ValueError(f"Index width flag set on dense layer '{name}'")
+            if nnz != numel:
+                raise ValueError(f"Dense nnz={nnz} != numel={numel} for '{name}'")
+            idx = None
+
+        val_dtype = np.dtype("<i1" if is_quantized else "<f4")
+        val_b, offset = _read_exact(raw, offset, nnz * val_dtype.itemsize, "tensor values")
+        vals = np.frombuffer(val_b, dtype=val_dtype).astype(np.float32)
+
+        if is_quantized:
+            vals = vals * np.float32(scale)
+        if not np.all(np.isfinite(vals)):
+            raise ValueError(f"Non-finite tensor values (NaN/Inf) detected in layer '{name}'")
+
+        if idx is not None:
+            flat = np.zeros(numel, dtype=np.float32)
+            flat[idx] = vals
+            arr = flat.reshape(shape)
+        else:
+            arr = vals.reshape(shape).copy()
 
         reconstructed[name] = torch.from_numpy(arr)
 
+    if offset != len(raw):
+        raise ValueError(f"Trailing unexpected bytes in payload ({len(raw) - offset} bytes)")
+
+    if expected_shapes is not None and set(reconstructed.keys()) != set(expected_shapes.keys()):
+        missing = sorted(set(expected_shapes.keys()) - set(reconstructed.keys()))
+        raise ValueError(f"Payload missing expected layers: {missing}")
+
     return reconstructed
-
-
-def serialize_raw_gradients(state_diff: dict) -> bytes:
-    """Baseline uncompressed Float32 serialization."""
-    raw = {k: v.detach().cpu().numpy().astype(np.float32) for k, v in state_diff.items()}
-    return pickle.dumps(raw, protocol=pickle.HIGHEST_PROTOCOL)
 
 
 def profile_iot_radio(
