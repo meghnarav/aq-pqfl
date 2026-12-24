@@ -1,0 +1,7 @@
+K,Exposure Window (rounds),Handshakes,Handshake Data (KB),Total Wire Data (KB),MTU Fragments (127B),Radio Energy (mJ),Crypto Overhead (%),Handshake Share (%),Total Crypto Time (ms),Final Accuracy (%),Recommended Elbow
+1,1,160,355.0,4935.0,49626,11934.45,7.28,7.19,17.51,89.83,no
+2,2,80,177.5,4757.5,47847,11506.64,3.82,3.73,8.16,89.83,no
+5,5,32,71.0,4651.0,46771,11247.89,1.62,1.53,4.23,89.83,yes
+10,10,16,35.5,4615.5,46417,11162.76,0.86,0.77,2.98,89.83,no
+20,20,8,17.75,4597.75,46239,11119.96,0.48,0.39,2.41,89.83,no
+static,∞ (20+),8,17.75,4597.75,46239,11119.96,0.48,0.39,2.35,89.83,no
