@@ -1,0 +1,3 @@
+Architecture,Transport,Updates Verified,Total Wire Data (KB),Total 127B Fragments,Avg Fragments/Update,Mean Latency (ms),P95 Latency (ms),Total Time (ms),Throughput (KB/s),Sim 250kbps Energy (mJ)
+Float32 (Classical X25519),CoAP/UDP (aiocoap loopback),4/4,824.16,8276,2069.0,2027.69,4175.13,8110.76,101.61,1990.28
+AQ-PQFL (ML-KEM + Top-K + INT8),CoAP/UDP (aiocoap loopback),4/4,113.48,1142,285.5,501.57,819.72,2006.28,56.56,274.64
