@@ -1,11 +1,12 @@
 """
-Lightweight Edge IoT Anomaly Detection Model & Non-IID Federated Dataset Generator.
+Lightweight Edge IoT & MNIST Models with Non-IID Dirichlet Federated Dataset Partitioning.
 """
 
 import numpy as np
 import torch
 import torch.nn as nn
-from torch.utils.data import TensorDataset, DataLoader
+from torch.utils.data import DataLoader, Subset, TensorDataset
+from torchvision import datasets, transforms
 
 
 class EdgeIoTClassifier(nn.Module):
@@ -25,34 +26,280 @@ class EdgeIoTClassifier(nn.Module):
         return self.net(x)
 
 
-def create_non_iid_iot_datasets(
-    num_clients: int = 10, samples_per_client: int = 250, input_dim: int = 20, num_classes: int = 4, seed: int = 42
+class MNISTClassifier(nn.Module):
+    """Compact MLP for MNIST suitable for fast CPU federated simulation (~206 KB float32 weights)."""
+
+    def __init__(self, num_classes: int = 10):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Flatten(),
+            nn.Linear(28 * 28, 64),
+            nn.ReLU(),
+            nn.Linear(64, 32),
+            nn.ReLU(),
+            nn.Linear(32, num_classes),
+        )
+
+    def forward(self, x):
+        return self.net(x)
+
+
+def dirichlet_partition(
+    targets: np.ndarray,
+    num_clients: int,
+    alpha: float = 0.5,
+    min_size: int = 10,
+    seed: int = 42,
+) -> list[np.ndarray]:
+    """
+    Partitions dataset indices across `num_clients` using a symmetric Dirichlet
+    distribution Dir(alpha) over class labels.
+
+    Smaller `alpha` produces stronger non-IID label skew across clients;
+    larger `alpha` approaches an IID split.
+    """
+    if alpha <= 0:
+        raise ValueError(f"Dirichlet alpha must be > 0, got {alpha}")
+    if num_clients < 1:
+        raise ValueError(f"num_clients must be >= 1, got {num_clients}")
+
+    rng = np.random.default_rng(seed)
+    targets = np.asarray(targets)
+    num_samples = len(targets)
+    classes = np.unique(targets)
+    effective_min_size = min(min_size, max(1, num_samples // (num_clients * 2)))
+    max_per_client = num_samples / num_clients
+
+    client_indices: list[list[int]] = [[] for _ in range(num_clients)]
+    for _ in range(100):
+        candidate: list[list[int]] = [[] for _ in range(num_clients)]
+        for c in classes:
+            idx_c = np.where(targets == c)[0].copy()
+            rng.shuffle(idx_c)
+            proportions = rng.dirichlet(np.repeat(alpha, num_clients))
+
+            # Mild balancing so client sizes don't collapse while keeping label skew sharp.
+            capacity_mask = np.array(
+                [len(candidate[cid]) < max_per_client for cid in range(num_clients)],
+                dtype=np.float64,
+            )
+            masked = proportions * capacity_mask
+            if masked.sum() <= 0:
+                masked = proportions
+            proportions = masked / masked.sum()
+
+            split_points = (np.cumsum(proportions) * len(idx_c)).astype(int)[:-1]
+            for cid, chunk in enumerate(np.split(idx_c, split_points)):
+                candidate[cid].extend(chunk.tolist())
+
+        if min(len(idxs) for idxs in candidate) >= effective_min_size:
+            client_indices = candidate
+            break
+    else:
+        client_indices = candidate
+
+    result = []
+    for idxs in client_indices:
+        arr = np.array(idxs, dtype=np.int64)
+        rng.shuffle(arr)
+        result.append(arr)
+    return result
+
+
+def summarize_client_distributions(
+    client_targets: list[np.ndarray], num_classes: int
+) -> tuple[np.ndarray, dict]:
+    """Computes per-client class count matrix and basic heterogeneity statistics."""
+    counts = np.zeros((len(client_targets), num_classes), dtype=np.int64)
+    for cid, y in enumerate(client_targets):
+        c, n = np.unique(y, return_counts=True)
+        counts[cid, c] = n
+
+    totals = counts.sum(axis=1)
+    safe_totals = np.maximum(totals, 1)
+    props = counts / safe_totals[:, None]
+    uniform = np.full(num_classes, 1.0 / num_classes)
+
+    # Mean total variation distance from uniform class distribution (0 = uniform, ~1 = single-class)
+    tv_distances = 0.5 * np.abs(props - uniform).sum(axis=1)
+    dominant_shares = props.max(axis=1) * 100.0
+    classes_present = (counts > 0).sum(axis=1)
+
+    stats = {
+        "total_train_samples": int(totals.sum()),
+        "min_client_samples": int(totals.min()),
+        "max_client_samples": int(totals.max()),
+        "mean_classes_per_client": float(classes_present.mean()),
+        "min_dominant_share_pct": float(dominant_shares.min()),
+        "max_dominant_share_pct": float(dominant_shares.max()),
+        "mean_tv_from_uniform": float(tv_distances.mean()),
+    }
+    return counts, stats
+
+
+def print_distribution_summary(
+    dataset_name: str,
+    alpha: float,
+    counts: np.ndarray,
+    stats: dict,
+    test_samples: int,
+):
+    """Prints a readable per-client label distribution table and heterogeneity metrics."""
+    num_clients, num_classes = counts.shape
+    print(
+        f"\nDataset: {dataset_name.upper()} | Non-IID Dirichlet alpha={alpha} | "
+        f"Train samples={stats['total_train_samples']} | Test samples={test_samples}"
+    )
+    print(
+        f"Heterogeneity: client size [{stats['min_client_samples']}, {stats['max_client_samples']}] | "
+        f"mean classes/client={stats['mean_classes_per_client']:.2f}/{num_classes} | "
+        f"dominant class share=[{stats['min_dominant_share_pct']:.1f}%, {stats['max_dominant_share_pct']:.1f}%] | "
+        f"mean TV from uniform={stats['mean_tv_from_uniform']:.3f}"
+    )
+
+    header = f"{'Client':<8} | {'Total':>5} | " + " ".join(f"{'C'+str(c):>4}" for c in range(num_classes))
+    print("-" * len(header))
+    print(header)
+    print("-" * len(header))
+    for cid in range(num_clients):
+        row_vals = " ".join(f"{counts[cid, c]:>4d}" for c in range(num_classes))
+        print(f"C{cid:<7d} | {counts[cid].sum():>5d} | {row_vals}")
+    print("-" * len(header))
+
+
+def _stratified_subset_indices(targets: np.ndarray, max_samples: int, seed: int = 42) -> np.ndarray:
+    """Selects a balanced stratified subset of `max_samples` indices."""
+    rng = np.random.default_rng(seed)
+    classes = np.unique(targets)
+    per_class = max_samples // len(classes)
+    remainder = max_samples % len(classes)
+
+    selected = []
+    for i, c in enumerate(classes):
+        idx_c = np.where(targets == c)[0].copy()
+        rng.shuffle(idx_c)
+        take = per_class + (1 if i < remainder else 0)
+        selected.extend(idx_c[:take].tolist())
+
+    arr = np.array(selected, dtype=np.int64)
+    rng.shuffle(arr)
+    return arr
+
+
+def create_non_iid_mnist_datasets(
+    num_clients: int = 8,
+    alpha: float = 0.5,
+    max_train_samples: int | None = 8000,
+    batch_size: int = 32,
+    data_dir: str = "data",
+    seed: int = 42,
 ):
     """
-    Generates synthetic multi-class IoT telemetry & intrusion signatures with non-IID client skew,
-    plus a global held-out test loader.
+    Downloads MNIST via torchvision (cached in `data_dir`) and partitions training data
+    across clients using a non-IID Dirichlet(alpha) split.
+    """
+    transform = transforms.Compose([
+        transforms.ToTensor(),
+        transforms.Normalize((0.1307,), (0.3081,)),
+    ])
+    train_ds = datasets.MNIST(root=data_dir, train=True, download=True, transform=transform)
+    test_ds = datasets.MNIST(root=data_dir, train=False, download=True, transform=transform)
+
+    all_targets = train_ds.targets.numpy()
+    if max_train_samples is not None and max_train_samples < len(train_ds):
+        subset_idx = _stratified_subset_indices(all_targets, max_train_samples, seed=seed)
+        sub_targets = all_targets[subset_idx]
+        local_partitions = dirichlet_partition(sub_targets, num_clients=num_clients, alpha=alpha, seed=seed)
+        partitions = [subset_idx[p] for p in local_partitions]
+    else:
+        partitions = dirichlet_partition(all_targets, num_clients=num_clients, alpha=alpha, seed=seed)
+
+    client_loaders = []
+    client_targets = []
+    for idxs in partitions:
+        client_subset = Subset(train_ds, idxs.tolist())
+        # Use a deterministic per-client shuffle generator for reproducible runs across modes.
+        client_loaders.append(DataLoader(client_subset, batch_size=batch_size, shuffle=True))
+        client_targets.append(all_targets[idxs])
+
+    test_loader = DataLoader(test_ds, batch_size=256, shuffle=False)
+    counts, stats = summarize_client_distributions(client_targets, num_classes=10)
+    return client_loaders, test_loader, counts, stats, len(test_ds)
+
+
+def create_non_iid_iot_datasets(
+    num_clients: int = 10,
+    samples_per_client: int = 250,
+    input_dim: int = 20,
+    num_classes: int = 4,
+    alpha: float = 0.5,
+    seed: int = 42,
+):
+    """
+    Generates synthetic multi-class IoT telemetry & intrusion signatures with non-IID
+    Dirichlet(alpha) client skew, plus a balanced global held-out test loader.
     """
     rng = np.random.default_rng(seed)
     class_centers = rng.normal(0, 1.8, size=(num_classes, input_dim)).astype(np.float32)
 
+    total_train = num_clients * samples_per_client
+    y_all = rng.integers(0, num_classes, size=total_train)
+    X_all = class_centers[y_all] + rng.normal(0, 0.85, size=(total_train, input_dim)).astype(np.float32)
+
+    partitions = dirichlet_partition(y_all, num_clients=num_clients, alpha=alpha, seed=seed)
+
     client_loaders = []
-    for cid in range(num_clients):
-        # Each client specializes in 2 primary traffic classes (non-IID distribution)
-        dominant_classes = [cid % num_classes, (cid + 1) % num_classes]
-        probs = np.array([0.05] * num_classes)
-        for dc in dominant_classes:
-            probs[dc] = 0.45
-        probs /= probs.sum()
-
-        y = rng.choice(num_classes, size=samples_per_client, p=probs)
-        X = class_centers[y] + rng.normal(0, 0.85, size=(samples_per_client, input_dim)).astype(np.float32)
-
-        ds = TensorDataset(torch.from_numpy(X), torch.from_numpy(y).long())
+    client_targets = []
+    for idxs in partitions:
+        X_c = X_all[idxs]
+        y_c = y_all[idxs]
+        ds = TensorDataset(torch.from_numpy(X_c), torch.from_numpy(y_c).long())
         client_loaders.append(DataLoader(ds, batch_size=32, shuffle=True))
+        client_targets.append(y_c)
 
-    # Balanced global test set
     y_test = rng.integers(0, num_classes, size=600)
     X_test = class_centers[y_test] + rng.normal(0, 0.85, size=(600, input_dim)).astype(np.float32)
     test_loader = DataLoader(TensorDataset(torch.from_numpy(X_test), torch.from_numpy(y_test).long()), batch_size=64)
 
-    return client_loaders, test_loader
+    counts, stats = summarize_client_distributions(client_targets, num_classes=num_classes)
+    return client_loaders, test_loader, counts, stats, len(y_test)
+
+
+def load_federated_dataset(
+    dataset: str = "mnist",
+    num_clients: int = 8,
+    alpha: float = 0.5,
+    seed: int = 42,
+):
+    """Unified factory returning model constructor, client/test loaders, and split metadata."""
+    if dataset == "mnist":
+        client_loaders, test_loader, counts, stats, test_samples = create_non_iid_mnist_datasets(
+            num_clients=num_clients, alpha=alpha, seed=seed
+        )
+        return {
+            "name": "mnist",
+            "model_fn": lambda: MNISTClassifier(num_classes=10),
+            "client_loaders": client_loaders,
+            "test_loader": test_loader,
+            "counts": counts,
+            "stats": stats,
+            "test_samples": test_samples,
+            "local_epochs": 1,
+            "lr": 0.05,
+        }
+    if dataset == "synthetic":
+        client_loaders, test_loader, counts, stats, test_samples = create_non_iid_iot_datasets(
+            num_clients=num_clients, alpha=alpha, seed=seed
+        )
+        return {
+            "name": "synthetic",
+            "model_fn": EdgeIoTClassifier,
+            "client_loaders": client_loaders,
+            "test_loader": test_loader,
+            "counts": counts,
+            "stats": stats,
+            "test_samples": test_samples,
+            "local_epochs": 2,
+            "lr": 0.03,
+        }
+    raise ValueError(f"Unsupported dataset: {dataset}. Choose from 'mnist' or 'synthetic'.")
