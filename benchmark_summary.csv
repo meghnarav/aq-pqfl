@@ -1,4 +1,4 @@
 Architecture,Final Accuracy (%),Total Wire Data (KB),Total 127B MTU Fragments,Total Radio Energy (mJ)
-Classical ECDH + Float32 (Quantum-Vulnerable),100.0,1121.95,11280,2712.75
-Naive Per-Round ML-KEM-768 + Float32,100.0,1380.7,13920,3347.7
-Proposed AQ-PQFL (Cached ML-KEM + Top-K + INT8),100.0,250.3,2568,617.49
+Classical ECDH + Float32 (Quantum-Vulnerable),89.27,24732.19,248400,59737.35
+Naive Per-Round ML-KEM-768 + Float32,89.27,24990.94,250920,60343.35
+Proposed AQ-PQFL (Cached ML-KEM + Top-K + INT8),89.46,3484.35,35036,8425.76

@@ -6,14 +6,18 @@ Compares:
   3. Proposed AQ-PQFL (Session-Cached ML-KEM-768 + AES-256-GCM + Top-K + INT8)
 """
 
+import argparse
 import copy
 import csv
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
 import torch
 import torch.nn as nn
-import numpy as np
-import matplotlib.pyplot as plt
 
-from model_and_data import EdgeIoTClassifier, create_non_iid_iot_datasets
+from model_and_data import load_federated_dataset, print_distribution_summary
 from pqc_crypto import PQCSessionManager, ClassicalECDHManager
 from compression import (
     compress_gradients,
@@ -23,7 +27,7 @@ from compression import (
 )
 
 
-def train_local_client(global_model, loader, epochs: int = 2, lr: float = 0.03):
+def train_local_client(global_model, loader, epochs: int = 1, lr: float = 0.05):
     local_model = copy.deepcopy(global_model)
     local_model.train()
     optimizer = torch.optim.SGD(local_model.parameters(), lr=lr)
@@ -54,10 +58,24 @@ def evaluate_global(model, test_loader):
     return (correct / total) * 100.0
 
 
-def run_experiment(mode: str, num_clients: int = 8, num_rounds: int = 15):
-    torch.manual_seed(42)
-    client_loaders, test_loader = create_non_iid_iot_datasets(num_clients=num_clients)
-    global_model = EdgeIoTClassifier()
+def run_experiment(
+    mode: str,
+    dataset: str = "mnist",
+    alpha: float = 0.5,
+    num_clients: int = 8,
+    num_rounds: int = 15,
+    seed: int = 42,
+):
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    data = load_federated_dataset(
+        dataset=dataset, num_clients=num_clients, alpha=alpha, seed=seed
+    )
+    client_loaders = data["client_loaders"]
+    test_loader = data["test_loader"]
+    client_weights = np.array([len(loader.dataset) for loader in client_loaders], dtype=np.float64)
+    client_weights /= client_weights.sum()
+    global_model = data["model_fn"]()
 
     if mode == "classical_ecdh":
         crypto_agents = [ClassicalECDHManager() for _ in range(num_clients)]
@@ -85,7 +103,12 @@ def run_experiment(mode: str, num_clients: int = 8, num_rounds: int = 15):
         total_latency_ms = 0.0
 
         for cid in range(num_clients):
-            delta = train_local_client(global_model, client_loaders[cid])
+            delta = train_local_client(
+                global_model,
+                client_loaders[cid],
+                epochs=data["local_epochs"],
+                lr=data["lr"],
+            )
 
             if mode == "aq_pqfl":
                 payload = compress_gradients(delta, top_k_ratio=0.20, quantize_int8=True)
@@ -109,10 +132,13 @@ def run_experiment(mode: str, num_clients: int = 8, num_rounds: int = 15):
             total_latency_ms += radio["air_latency_ms"] + crypto_res["crypto_ms"]
             round_deltas.append(recovered_delta)
 
-        # FedAvg Aggregation
+        # Sample-weighted FedAvg aggregation (handles unequal Dirichlet client sizes)
         new_state = global_model.state_dict()
         for k in new_state:
-            avg_delta = torch.stack([d[k] for d in round_deltas], dim=0).mean(dim=0)
+            avg_delta = sum(
+                float(client_weights[cid]) * round_deltas[cid][k]
+                for cid in range(num_clients)
+            )
             new_state[k] = new_state[k] + avg_delta
         global_model.load_state_dict(new_state)
 
@@ -127,7 +153,51 @@ def run_experiment(mode: str, num_clients: int = 8, num_rounds: int = 15):
     return history
 
 
+def parse_args():
+    parser = argparse.ArgumentParser(description="AQ-PQFL Federated Learning Benchmark")
+    parser.add_argument(
+        "--dataset",
+        type=str,
+        default="mnist",
+        choices=["mnist", "synthetic"],
+        help="Dataset to benchmark (default: mnist)",
+    )
+    parser.add_argument(
+        "--alpha",
+        type=float,
+        default=0.5,
+        help="Dirichlet concentration parameter for non-IID client splits (default: 0.5)",
+    )
+    parser.add_argument(
+        "--rounds",
+        type=int,
+        default=15,
+        help="Number of federated training rounds (default: 15)",
+    )
+    parser.add_argument(
+        "--clients",
+        type=int,
+        default=8,
+        help="Number of federated clients (default: 8)",
+    )
+    return parser.parse_args()
+
+
 def main():
+    args = parse_args()
+
+    # Load once up front to download (if needed) and display client heterogeneity summary
+    preview = load_federated_dataset(
+        dataset=args.dataset, num_clients=args.clients, alpha=args.alpha, seed=42
+    )
+    print_distribution_summary(
+        dataset_name=preview["name"],
+        alpha=args.alpha,
+        counts=preview["counts"],
+        stats=preview["stats"],
+        test_samples=preview["test_samples"],
+    )
+
     modes = {
         "classical_ecdh": "Classical ECDH + Float32 (Quantum-Vulnerable)",
         "naive_pqc": "Naive Per-Round ML-KEM-768 + Float32",
@@ -136,8 +206,14 @@ def main():
 
     results = {}
     for key, label in modes.items():
-        print(f"Running simulation: {label}...")
-        results[key] = run_experiment(key, num_clients=8, num_rounds=15)
+        print(f"\nRunning simulation: {label}...")
+        results[key] = run_experiment(
+            key,
+            dataset=args.dataset,
+            alpha=args.alpha,
+            num_clients=args.clients,
+            num_rounds=args.rounds,
+        )
 
     # Save CSV Summary
     with open("benchmark_summary.csv", "w", newline="") as f:
@@ -166,7 +242,7 @@ def main():
     print("=" * 92)
 
     # Generate Comparison Plots
-    fig, axes = plt.subplots(1, 3, figsize=(15, 4.5))
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4.8))
     colors = {"classical_ecdh": "#64748b", "naive_pqc": "#dc2626", "aq_pqfl": "#0d9488"}
 
     for key, label in modes.items():
@@ -191,8 +267,14 @@ def main():
     axes[2].grid(True, alpha=0.3)
     axes[2].legend(loc="upper left", fontsize=8)
 
+    fig.suptitle(
+        f"AQ-PQFL Benchmark — {args.dataset.upper()} (Dirichlet α={args.alpha}, "
+        f"{args.clients} clients, {args.rounds} rounds)",
+        fontsize=12,
+        y=1.02,
+    )
     plt.tight_layout()
-    plt.savefig("benchmark_results.png", dpi=200)
+    plt.savefig("benchmark_results.png", dpi=200, bbox_inches="tight")
     print("Saved plots to benchmark_results.png and metrics to benchmark_summary.csv")
 
 
