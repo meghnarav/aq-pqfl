@@ -1,0 +1,50 @@
+services:
+  aq-pqfl:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: aq-pqfl:latest
+    working_dir: /app
+    volumes:
+      - .:/app
+      - aq_pqfl_data:/app/data
+    environment:
+      MPLCONFIGDIR: /tmp/matplotlib
+      MQTT_BROKER_HOST: ${MQTT_BROKER_HOST:-127.0.0.1}
+      MQTT_BROKER_PORT: ${MQTT_BROKER_PORT:-1883}
+    command: ["python", "-m", "unittest", "discover", "-s", "tests", "-p", "test_security.py", "-v"]
+
+  mosquitto:
+    image: eclipse-mosquitto:2
+    profiles: ["mqtt"]
+    volumes:
+      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+    ports:
+      - "1883:1883"
+    healthcheck:
+      test: ["CMD-SHELL", "mosquitto_sub -h 127.0.0.1 -p 1883 -t '$$SYS/broker/uptime' -C 1 -W 3 >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 4s
+      retries: 6
+
+  mqtt-eval:
+    image: aq-pqfl:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["mqtt"]
+    working_dir: /app
+    depends_on:
+      mosquitto:
+        condition: service_healthy
+    volumes:
+      - .:/app
+      - aq_pqfl_data:/app/data
+    environment:
+      MPLCONFIGDIR: /tmp/matplotlib
+      MQTT_BROKER_HOST: mosquitto
+      MQTT_BROKER_PORT: "1883"
+    command: ["python", "run_transport_eval.py", "--dataset", "mnist", "--alpha", "0.5", "--clients", "4"]
+
+volumes:
+  aq_pqfl_data:

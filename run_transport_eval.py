@@ -18,8 +18,10 @@ import argparse
 import asyncio
 import csv
 import hashlib
+import os
 import socket
 import struct
+import threading
 import time
 import matplotlib
 
@@ -262,14 +264,131 @@ def plot_transport_results(rows: list[dict], dataset: str, alpha: float, num_cli
     for bar, v, tms in zip(b3, tp, total_ms):
         axes[2].text(bar.get_x() + bar.get_width() / 2.0, bar.get_height() + max(tp) * 0.025, f"{v:,.1f} KB/s\n({tms:,.0f} ms total)", ha="center", va="bottom", fontsize=8.5)
 
+    transport_hdr = rows[0]["transport"]
     fig.suptitle(
-        f"Loopback CoAP/UDP Transport Benchmark — {dataset.upper()} (α={alpha}, {num_clients} signed updates, SHA-256 verified)\n"
-        "*102B application-layer chunks (127B - 25B model) before CoAP/UDP/IPv6 headers",
+        f"Loopback Transport Benchmark ({transport_hdr}) — {dataset.upper()} (α={alpha}, {num_clients} signed updates, SHA-256 verified)\n"
+        "*102B application-layer chunks (127B - 25B model) before CoAP/MQTT/UDP/TCP/IP headers",
         fontsize=11,
         y=1.05,
     )
     plt.tight_layout()
     plt.savefig("transport_results.png", dpi=200, bbox_inches="tight")
+
+
+def run_mqtt_benchmark(
+    updates: list[tuple[str, bytes]],
+    ledger: ByteLedger,
+    broker_host: str,
+    broker_port: int,
+) -> dict:
+    """Sends chunked signed encrypted updates over MQTT QoS 1 with SHA-256 reassembly check."""
+    import paho.mqtt.client as mqtt
+
+    topic_prefix = f"aqpqfl/{int(time.time() * 1000)}"
+    buffers: dict[int, dict[int, bytes]] = {}
+    expected_counts: dict[int, int] = {}
+    digests: dict[int, bytes] = {}
+    done_events: dict[int, threading.Event] = {}
+    sub_ready = threading.Event()
+    received_chunks = 0
+    lock = threading.Lock()
+    hdr_size = struct.calcsize(FRAME_HDR_FMT)
+
+    def on_sub_connect(client, userdata, flags, reason_code, properties):
+        client.subscribe(f"{topic_prefix}/#", qos=1)
+
+    def on_subscribe(client, userdata, mid, reason_code_list, properties):
+        sub_ready.set()
+
+    def on_message(client, userdata, msg):
+        nonlocal received_chunks
+        update_id, seq, total = struct.unpack(FRAME_HDR_FMT, msg.payload[:hdr_size])
+        body = msg.payload[hdr_size:]
+        with lock:
+            received_chunks += 1
+            if update_id not in buffers:
+                buffers[update_id] = {}
+                expected_counts[update_id] = total
+            buffers[update_id][seq] = body
+            if len(buffers[update_id]) == expected_counts[update_id]:
+                ordered = b"".join(buffers[update_id][i] for i in range(total))
+                digests[update_id] = hashlib.sha256(ordered).digest()
+                del buffers[update_id]
+                del expected_counts[update_id]
+                ev = done_events.get(update_id)
+                if ev is not None:
+                    ev.set()
+
+    sub = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+    sub.on_connect = on_sub_connect
+    sub.on_subscribe = on_subscribe
+    sub.on_message = on_message
+    sub.connect(broker_host, broker_port, keepalive=60)
+    sub.loop_start()
+
+    pub = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+    pub.connect(broker_host, broker_port, keepalive=60)
+    pub.loop_start()
+
+    latencies_ms = []
+    fragment_counts = []
+    sent_bytes = 0
+    verified = 0
+
+    try:
+        if not sub_ready.wait(timeout=5.0):
+            raise RuntimeError("MQTT subscriber failed to subscribe in time")
+
+        for update_id, (_cid_lbl, blob) in enumerate(updates):
+            chunks = chunk_bytes(blob, CHUNK_PAYLOAD)
+            expected_digest = hashlib.sha256(blob).digest()
+            total_chunks = len(chunks)
+            ev = threading.Event()
+            with lock:
+                done_events[update_id] = ev
+
+            t0 = time.perf_counter()
+            for seq, chunk in enumerate(chunks):
+                hdr = struct.pack(FRAME_HDR_FMT, update_id, seq, total_chunks)
+                info = pub.publish(f"{topic_prefix}/{update_id}", hdr + chunk, qos=1)
+                info.wait_for_publish(timeout=10.0)
+            if not ev.wait(timeout=30.0):
+                raise RuntimeError(f"MQTT reassembly timed out for update {update_id}")
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+            if digests.get(update_id) == expected_digest:
+                verified += 1
+            else:
+                raise RuntimeError(f"MQTT integrity check failed for update {update_id}")
+
+            latencies_ms.append(elapsed_ms)
+            fragment_counts.append(total_chunks)
+            sent_bytes += len(blob)
+    finally:
+        pub.loop_stop()
+        pub.disconnect()
+        sub.loop_stop()
+        sub.disconnect()
+
+    total_time_s = sum(latencies_ms) / 1000.0
+    sent_kb = sent_bytes / 1024.0
+    radio_energy = profile_iot_radio(ledger.total_wire_bytes, mtu_bytes=MTU_BYTES)["radio_energy_mj"]
+
+    return {
+        "transport": f"MQTT QoS1 ({broker_host}:{broker_port}, 102B app chunks)",
+        "updates": len(updates),
+        "verified": verified,
+        "sent_uplink_kb": round(sent_kb, 2),
+        "total_fragments": sum(fragment_counts),
+        "received_fragments": received_chunks,
+        "avg_fragments": round(float(np.mean(fragment_counts)), 1),
+        "mean_latency_ms": round(float(np.mean(latencies_ms)), 2),
+        "p95_latency_ms": round(float(np.percentile(latencies_ms, 95)), 2),
+        "total_time_ms": round(sum(latencies_ms), 2),
+        "throughput_kb_s": round(sent_kb / max(1e-9, total_time_s), 2),
+        "ledger": ledger,
+        "sim_radio_energy_mj": round(radio_energy, 2),
+    }
 
 
 def parse_args():
@@ -278,13 +397,18 @@ def parse_args():
     parser.add_argument("--alpha", type=float, default=0.5)
     parser.add_argument("--clients", type=int, default=4)
     parser.add_argument("--top-k", type=float, default=0.20)
+    parser.add_argument("--broker-host", type=str, default=os.environ.get("MQTT_BROKER_HOST", "127.0.0.1"))
+    parser.add_argument("--broker-port", type=int, default=int(os.environ.get("MQTT_BROKER_PORT", "1883")))
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
-    mosquitto_up = is_mosquitto_running()
-    print(f"Mosquitto broker on 127.0.0.1:1883: {'detected' if mosquitto_up else 'not running (using aiocoap CoAP/UDP loopback)'}")
+    mosquitto_up = is_mosquitto_running(args.broker_host, args.broker_port)
+    print(
+        f"Mosquitto broker on {args.broker_host}:{args.broker_port}: "
+        f"{'detected (using MQTT QoS1)' if mosquitto_up else 'not running (using aiocoap CoAP/UDP loopback)'}"
+    )
 
     print(f"Generating {args.clients} real zlib-compressed, encrypted, ML-DSA-65-signed updates on {args.dataset.upper()} (α={args.alpha})...")
     (float32_updates, f32_ledger), (aq_updates, aq_ledger) = prepare_updates(
@@ -296,8 +420,12 @@ def main():
         ("Float32+zlib (X25519 + ML-DSA-65)", float32_updates, f32_ledger),
         ("AQ-PQFL (ML-KEM + Top-K + INT8 + ML-DSA-65)", aq_updates, aq_ledger),
     ]:
-        print(f"Sending {arch_name} ({sum(len(b) for _, b in ups)/1024:.2f} KB across {sum(len(chunk_bytes(b)) for _, b in ups)} 102B app-layer CoAP chunks)...")
-        r = asyncio.run(run_coap_benchmark(ups, ledger))
+        if mosquitto_up:
+            print(f"Sending {arch_name} ({sum(len(b) for _, b in ups)/1024:.2f} KB across {sum(len(chunk_bytes(b)) for _, b in ups)} 102B app-layer MQTT chunks)...")
+            r = run_mqtt_benchmark(ups, ledger, args.broker_host, args.broker_port)
+        else:
+            print(f"Sending {arch_name} ({sum(len(b) for _, b in ups)/1024:.2f} KB across {sum(len(chunk_bytes(b)) for _, b in ups)} 102B app-layer CoAP chunks)...")
+            r = asyncio.run(run_coap_benchmark(ups, ledger))
         r["architecture"] = arch_name
         rows.append(r)
 
