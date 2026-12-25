@@ -171,6 +171,49 @@ class TestCompressionSecurity(unittest.TestCase):
         with self.assertRaises(ValueError):
             compression.decompress_gradients(zlib.compress(raw))
 
+    def test_varint_delta_malformed_inputs_rejected(self):
+        flags = compression.FLAG_QUANTIZED | compression.FLAG_SPARSE | compression.FLAG_IDX_DELTA_VARINT
+        vals = np.array([1, 2], dtype="<i1").tobytes()
+
+        # Duplicate index via zero delta on second entry: [3, 0] -> indices [3, 3]
+        blob_dup = _build_raw_binary_layer("w", (10,), flags, 0.1, 2, bytes([3, 0]), vals)
+        with self.assertRaises(ValueError):
+            compression.decompress_gradients(blob_dup)
+
+        # Out-of-bounds cumulative index: [6, 5] -> indices [6, 11] >= numel=10
+        blob_oob = _build_raw_binary_layer("w", (10,), flags, 0.1, 2, bytes([6, 5]), vals)
+        with self.assertRaises(ValueError):
+            compression.decompress_gradients(blob_oob)
+
+        # Overflow / unterminated varint (> 35 shift bits)
+        blob_ovf = _build_raw_binary_layer("w", (10,), flags, 0.1, 2, bytes([0x80] * 8 + [0x01]), vals)
+        with self.assertRaises(ValueError):
+            compression.decompress_gradients(blob_ovf)
+
+        # Conflicting index flags (varint + uint16)
+        blob_conflict = _build_raw_binary_layer("w", (10,), flags | compression.FLAG_IDX_UINT16, 0.1, 2, bytes([1, 1]), vals)
+        with self.assertRaises(ValueError):
+            compression.decompress_gradients(blob_conflict)
+
+    def test_byte_ledger_exact_conservation(self):
+        import accounting
+
+        ledger = accounting.ByteLedger()
+        e1 = ledger.add(
+            uplink_payload_bytes=11_480,
+            downlink_model_bytes=192_550,
+            kem_handshake_bytes=2_272,
+            dsa_signature_bytes=3_309,
+            aead_framing_bytes=114,
+        )
+        self.assertEqual(e1["total_wire_bytes"], 209_725)
+        self.assertEqual(
+            ledger.total_wire_bytes,
+            sum(ledger.as_bytes_dict()[k] for k in accounting.COMPONENT_KEYS),
+        )
+        with self.assertRaises(ValueError):
+            accounting.account_round_bytes(uplink_payload_bytes=-1)
+
 
 class TestCryptoSecurity(unittest.TestCase):
     def test_hkdf_derivation_properties(self):

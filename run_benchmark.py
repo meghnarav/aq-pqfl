@@ -1,14 +1,21 @@
 """
-Head-to-Head Benchmark Runner for AQ-PQFL Prototype.
-Compares:
-  1. Classical ECDH + Float32 (Quantum-Vulnerable Baseline)
-  2. Naive Per-Round ML-KEM-768 + Float32 (Unoptimized PQC Baseline)
-  3. Proposed AQ-PQFL (Session-Cached ML-KEM-768 + AES-256-GCM + Top-K + INT8)
+Head-to-Head Byte-Budget Benchmark for AQ-PQFL Prototype.
+
+Compares apples-to-apples (all baselines use `zlib` compression, `ML-DSA-65`
+update signatures, explicit downlink model broadcast accounting, and shared
+`ByteLedger` conservation checks):
+  1. Classical ECDH (X25519) + Float32+zlib + ML-DSA-65
+  2. Naive Per-Round ML-KEM-768 + Float32+zlib + ML-DSA-65
+  3. Proposed AQ-PQFL (Cached ML-KEM-768 K=5 + Sorted-Delta Top-K + INT8 + zlib + ML-DSA-65)
+
+Supports multi-seed runs via `--seeds` (e.g. `--seeds 42,123,2026`) and reports
+accuracy as `mean ± SD`.
 """
 
 import argparse
 import copy
 import csv
+import hashlib
 import matplotlib
 
 matplotlib.use("Agg")
@@ -17,14 +24,10 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from accounting import ACCOUNTING_CSV_COLUMNS, ByteLedger
+from compression import compress_gradients, decompress_gradients, profile_iot_radio
 from model_and_data import load_federated_dataset, print_distribution_summary
-from pqc_crypto import PQCSessionManager, ClassicalECDHManager
-from compression import (
-    compress_gradients,
-    decompress_gradients,
-    serialize_raw_gradients,
-    profile_iot_radio,
-)
+from pqc_crypto import ClassicalECDHManager, MLDSASigner, PQCSessionManager
 
 
 def train_local_client(global_model, loader, epochs: int = 1, lr: float = 0.05):
@@ -58,6 +61,13 @@ def evaluate_global(model, test_loader):
     return (correct / total) * 100.0
 
 
+def compute_model_digest(model: nn.Module) -> bytes:
+    h = hashlib.sha256()
+    for _, v in model.state_dict().items():
+        h.update(v.detach().cpu().numpy().astype(np.float32, copy=False).tobytes())
+    return h.digest()
+
+
 def run_experiment(
     mode: str,
     dataset: str = "mnist",
@@ -76,20 +86,36 @@ def run_experiment(
     client_weights = np.array([len(loader.dataset) for loader in client_loaders], dtype=np.float64)
     client_weights /= client_weights.sum()
     global_model = data["model_fn"]()
+    expected_shapes = {k: tuple(v.shape) for k, v in global_model.state_dict().items()}
+
+    ecdh_agents: list[ClassicalECDHManager] = []
+    pqc_agents: list[PQCSessionManager] = []
 
     if mode == "classical_ecdh":
-        crypto_agents = [ClassicalECDHManager() for _ in range(num_clients)]
+        ecdh_agents = [ClassicalECDHManager() for _ in range(num_clients)]
     elif mode == "naive_pqc":
-        crypto_agents = [PQCSessionManager(kem_alg="ML-KEM-768", rotation_interval=1) for _ in range(num_clients)]
+        pqc_agents = [
+            PQCSessionManager(kem_alg="ML-KEM-768", rotation_interval=1, client_id=f"client-{i}")
+            for i in range(num_clients)
+        ]
     elif mode == "aq_pqfl":
-        crypto_agents = [PQCSessionManager(kem_alg="ML-KEM-768", rotation_interval=5) for _ in range(num_clients)]
+        pqc_agents = [
+            PQCSessionManager(kem_alg="ML-KEM-768", rotation_interval=5, client_id=f"client-{i}")
+            for i in range(num_clients)
+        ]
     else:
         raise ValueError(f"Unknown mode: {mode}")
 
+    signers = [MLDSASigner("ML-DSA-65") for _ in range(num_clients)]
+    registry = {f"client-{i}": signers[i].public_key for i in range(num_clients)}
+
+    total_ledger = ByteLedger()
     history = {
         "round": [],
         "accuracy": [],
         "wire_bytes": [],
+        "uplink_bytes": [],
+        "downlink_bytes": [],
         "mtu_fragments": [],
         "energy_mj": [],
         "air_latency_ms": [],
@@ -97,10 +123,14 @@ def run_experiment(
 
     for rnd in range(1, num_rounds + 1):
         round_deltas = []
-        total_wire_bytes = 0
-        total_fragments = 0
-        total_energy_mj = 0.0
-        total_latency_ms = 0.0
+        round_ledger = ByteLedger()
+        round_fragments = 0
+        round_energy_mj = 0.0
+        round_latency_ms = 0.0
+
+        # Server broadcasts zlib-compressed global model weights to all clients each round.
+        model_digest = compute_model_digest(global_model)
+        dl_blob_len = len(compress_gradients(global_model.state_dict(), top_k_ratio=1.0, quantize_int8=False))
 
         for cid in range(num_clients):
             delta = train_local_client(
@@ -112,27 +142,76 @@ def run_experiment(
 
             if mode == "aq_pqfl":
                 payload = compress_gradients(delta, top_k_ratio=0.20, quantize_int8=True)
-                crypto_res = crypto_agents[cid].encrypt_payload(payload)
-                decrypted_blob = crypto_agents[cid].decrypt_payload(crypto_res["packet_bytes"])
-                recovered_delta = decompress_gradients(decrypted_blob)
+                crypto_res = pqc_agents[cid].encrypt_payload(
+                    payload, client_id=f"client-{cid}", round_num=rnd, model_hash=model_digest
+                )
+                sig, sign_ms = signers[cid].sign_packet(
+                    crypto_res["header_bytes"], crypto_res["nonce"], crypto_res["ciphertext"]
+                )
+                valid, verify_ms = MLDSASigner.verify_packet(
+                    crypto_res["header_bytes"],
+                    crypto_res["nonce"],
+                    crypto_res["ciphertext"],
+                    sig,
+                    registry[f"client-{cid}"],
+                )
+                assert valid, "Benign signature failed verification"
+                decrypted_blob = pqc_agents[cid].decrypt_payload(
+                    crypto_res["packet_bytes"],
+                    expected_client_id=f"client-{cid}",
+                    expected_round=rnd,
+                    expected_model_hash=model_digest,
+                )
+                recovered_delta = decompress_gradients(decrypted_blob, expected_shapes=expected_shapes)
             elif mode == "naive_pqc":
-                payload = serialize_raw_gradients(delta)
-                crypto_res = crypto_agents[cid].encrypt_payload(payload, force_rekey=True)
-                recovered_delta = delta
-            else:  # classical_ecdh
-                payload = serialize_raw_gradients(delta)
-                crypto_res = crypto_agents[cid].encrypt_payload(payload)
-                recovered_delta = delta
+                payload = compress_gradients(delta, top_k_ratio=1.0, quantize_int8=False)
+                crypto_res = pqc_agents[cid].encrypt_payload(
+                    payload, force_rekey=True, client_id=f"client-{cid}", round_num=rnd, model_hash=model_digest
+                )
+                sig, sign_ms = signers[cid].sign_packet(
+                    crypto_res["header_bytes"], crypto_res["nonce"], crypto_res["ciphertext"]
+                )
+                valid, verify_ms = MLDSASigner.verify_packet(
+                    crypto_res["header_bytes"],
+                    crypto_res["nonce"],
+                    crypto_res["ciphertext"],
+                    sig,
+                    registry[f"client-{cid}"],
+                )
+                assert valid, "Benign signature failed verification"
+                decrypted_blob = pqc_agents[cid].decrypt_payload(
+                    crypto_res["packet_bytes"],
+                    expected_client_id=f"client-{cid}",
+                    expected_round=rnd,
+                    expected_model_hash=model_digest,
+                )
+                recovered_delta = decompress_gradients(decrypted_blob, expected_shapes=expected_shapes)
+            else:  # classical_ecdh (apples-to-apples Float32+zlib + ML-DSA-65 signature)
+                payload = compress_gradients(delta, top_k_ratio=1.0, quantize_int8=False)
+                crypto_res = ecdh_agents[cid].encrypt_payload(payload)
+                sig, sign_ms = signers[cid].sign(crypto_res["packet_bytes"])
+                valid, verify_ms = MLDSASigner.verify(
+                    crypto_res["packet_bytes"], sig, registry[f"client-{cid}"]
+                )
+                assert valid, "Benign signature failed verification"
+                recovered_delta = decompress_gradients(payload, expected_shapes=expected_shapes)
 
-            radio = profile_iot_radio(crypto_res["total_wire_bytes"], mtu_bytes=127)
-
-            total_wire_bytes += crypto_res["total_wire_bytes"]
-            total_fragments += radio["mtu_fragments"]
-            total_energy_mj += radio["radio_energy_mj"]
-            total_latency_ms += radio["air_latency_ms"] + crypto_res["crypto_ms"]
+            entry = round_ledger.add(
+                uplink_payload_bytes=len(payload),
+                downlink_model_bytes=dl_blob_len,
+                kem_handshake_bytes=crypto_res["handshake_bytes"],
+                dsa_signature_bytes=len(sig),
+                aead_framing_bytes=crypto_res["framing_bytes"],
+            )
+            radio = profile_iot_radio(entry["total_wire_bytes"], mtu_bytes=127)
+            round_fragments += radio["mtu_fragments"]
+            round_energy_mj += radio["radio_energy_mj"]
+            round_latency_ms += radio["air_latency_ms"] + crypto_res["crypto_ms"] + sign_ms + verify_ms
             round_deltas.append(recovered_delta)
 
-        # Sample-weighted FedAvg aggregation (handles unequal Dirichlet client sizes)
+        total_ledger.add_entry(round_ledger.as_bytes_dict())
+
+        # Sample-weighted FedAvg aggregation
         new_state = global_model.state_dict()
         for k in new_state:
             avg_delta = sum(
@@ -145,50 +224,45 @@ def run_experiment(
         acc = evaluate_global(global_model, test_loader)
         history["round"].append(rnd)
         history["accuracy"].append(round(acc, 2))
-        history["wire_bytes"].append(total_wire_bytes)
-        history["mtu_fragments"].append(total_fragments)
-        history["energy_mj"].append(round(total_energy_mj, 2))
-        history["air_latency_ms"].append(round(total_latency_ms, 2))
+        history["wire_bytes"].append(round_ledger.total_wire_bytes)
+        history["uplink_bytes"].append(round_ledger.uplink_payload_bytes)
+        history["downlink_bytes"].append(round_ledger.downlink_model_bytes)
+        history["mtu_fragments"].append(round_fragments)
+        history["energy_mj"].append(round(round_energy_mj, 2))
+        history["air_latency_ms"].append(round(round_latency_ms, 2))
 
+    history["ledger"] = total_ledger
     return history
 
 
+def parse_seeds(raw: str) -> list[int]:
+    seeds = [int(s.strip()) for s in raw.split(",") if s.strip()]
+    if not seeds:
+        raise ValueError("At least one seed must be provided")
+    return seeds
+
+
 def parse_args():
-    parser = argparse.ArgumentParser(description="AQ-PQFL Federated Learning Benchmark")
+    parser = argparse.ArgumentParser(description="AQ-PQFL Byte-Budget Federated Learning Benchmark")
+    parser.add_argument("--dataset", type=str, default="mnist", choices=["mnist", "synthetic"])
+    parser.add_argument("--alpha", type=float, default=0.5)
+    parser.add_argument("--rounds", type=int, default=15)
+    parser.add_argument("--clients", type=int, default=8)
     parser.add_argument(
-        "--dataset",
+        "--seeds",
         type=str,
-        default="mnist",
-        choices=["mnist", "synthetic"],
-        help="Dataset to benchmark (default: mnist)",
-    )
-    parser.add_argument(
-        "--alpha",
-        type=float,
-        default=0.5,
-        help="Dirichlet concentration parameter for non-IID client splits (default: 0.5)",
-    )
-    parser.add_argument(
-        "--rounds",
-        type=int,
-        default=15,
-        help="Number of federated training rounds (default: 15)",
-    )
-    parser.add_argument(
-        "--clients",
-        type=int,
-        default=8,
-        help="Number of federated clients (default: 8)",
+        default="42,123,2026",
+        help="Comma-separated random seeds for mean ± SD reporting (default: 42,123,2026)",
     )
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
+    seeds = parse_seeds(args.seeds)
 
-    # Load once up front to download (if needed) and display client heterogeneity summary
     preview = load_federated_dataset(
-        dataset=args.dataset, num_clients=args.clients, alpha=args.alpha, seed=42
+        dataset=args.dataset, num_clients=args.clients, alpha=args.alpha, seed=seeds[0]
     )
     print_distribution_summary(
         dataset_name=preview["name"],
@@ -199,83 +273,144 @@ def main():
     )
 
     modes = {
-        "classical_ecdh": "Classical ECDH + Float32 (Quantum-Vulnerable)",
-        "naive_pqc": "Naive Per-Round ML-KEM-768 + Float32",
-        "aq_pqfl": "Proposed AQ-PQFL (Cached ML-KEM + Top-K + INT8)",
+        "classical_ecdh": "Classical ECDH + Float32+zlib + ML-DSA-65",
+        "naive_pqc": "Naive Per-Round ML-KEM-768 + Float32+zlib + ML-DSA-65",
+        "aq_pqfl": "AQ-PQFL (Cached ML-KEM K=5 + Top-K + INT8 + zlib + ML-DSA-65)",
     }
 
-    results = {}
-    for key, label in modes.items():
-        print(f"\nRunning simulation: {label}...")
-        results[key] = run_experiment(
-            key,
-            dataset=args.dataset,
-            alpha=args.alpha,
-            num_clients=args.clients,
-            num_rounds=args.rounds,
-        )
+    per_seed: dict[str, list[dict]] = {k: [] for k in modes}
+    for seed in seeds:
+        print(f"\n--- Seed {seed} ---")
+        for key, label in modes.items():
+            print(f"  Running: {label}...")
+            h = run_experiment(
+                key,
+                dataset=args.dataset,
+                alpha=args.alpha,
+                num_clients=args.clients,
+                num_rounds=args.rounds,
+                seed=seed,
+            )
+            per_seed[key].append(h)
 
-    # Save CSV Summary
+    rows = []
+    for key, label in modes.items():
+        runs = per_seed[key]
+        final_accs = np.array([r["accuracy"][-1] for r in runs], dtype=np.float64)
+        avg_ledger = ByteLedger(
+            uplink_payload_bytes=int(round(np.mean([r["ledger"].uplink_payload_bytes for r in runs]))),
+            downlink_model_bytes=int(round(np.mean([r["ledger"].downlink_model_bytes for r in runs]))),
+            kem_handshake_bytes=int(round(np.mean([r["ledger"].kem_handshake_bytes for r in runs]))),
+            dsa_signature_bytes=int(round(np.mean([r["ledger"].dsa_signature_bytes for r in runs]))),
+            aead_framing_bytes=int(round(np.mean([r["ledger"].aead_framing_bytes for r in runs]))),
+        )
+        avg_frags = int(round(np.mean([sum(r["mtu_fragments"]) for r in runs])))
+        avg_energy = round(float(np.mean([sum(r["energy_mj"]) for r in runs])), 2)
+        rows.append({
+            "key": key,
+            "label": label,
+            "acc_mean": round(float(final_accs.mean()), 2),
+            "acc_sd": round(float(final_accs.std(ddof=1)) if len(final_accs) > 1 else 0.0, 2),
+            "ledger": avg_ledger,
+            "fragments": avg_frags,
+            "energy_mj": avg_energy,
+            "runs": runs,
+        })
+
+    # Save CSV Summary with explicit conserved byte components
     with open("benchmark_summary.csv", "w", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(["Architecture", "Final Accuracy (%)", "Total Wire Data (KB)", "Total 127B MTU Fragments", "Total Radio Energy (mJ)"])
-        for key, label in modes.items():
-            h = results[key]
-            writer.writerow([
-                label,
-                h["accuracy"][-1],
-                round(sum(h["wire_bytes"]) / 1024.0, 2),
-                sum(h["mtu_fragments"]),
-                round(sum(h["energy_mj"]), 2),
-            ])
-
-    # Print Terminal Summary Table
-    print("\n" + "=" * 92)
-    print(f"{'Architecture':<46} | {'Acc (%)':>7} | {'Data (KB)':>9} | {'Fragments':>9} | {'Energy (mJ)':>11}")
-    print("-" * 92)
-    for key, label in modes.items():
-        h = results[key]
-        print(
-            f"{label:<46} | {h['accuracy'][-1]:>7.2f} | "
-            f"{sum(h['wire_bytes'])/1024.0:>9.2f} | {sum(h['mtu_fragments']):>9d} | {sum(h['energy_mj']):>11.2f}"
+        writer.writerow(
+            ["Architecture", "Seeds", "Final Accuracy Mean (%)", "Final Accuracy SD (%)"]
+            + ACCOUNTING_CSV_COLUMNS
+            + ["Total 127B MTU Fragments", "Total Radio Energy (mJ)"]
         )
-    print("=" * 92)
+        for r in rows:
+            writer.writerow(
+                [r["label"], len(seeds), r["acc_mean"], r["acc_sd"]]
+                + r["ledger"].as_kb_row()
+                + [r["fragments"], r["energy_mj"]]
+            )
 
-    # Generate Comparison Plots
-    fig, axes = plt.subplots(1, 3, figsize=(15, 4.8))
+    print("\n" + "=" * 138)
+    print(
+        f"{'Architecture':<56} | {'Acc mean±SD':>12} | {'Up KB':>8} | {'Down KB':>9} | "
+        f"{'KEM KB':>6} | {'DSA KB':>6} | {'AEAD KB':>7} | {'Total KB':>9} | {'Energy mJ':>9}"
+    )
+    print("-" * 138)
+    for r in rows:
+        l = r["ledger"].as_kb_dict()
+        print(
+            f"{r['label']:<56} | {r['acc_mean']:>5.2f}±{r['acc_sd']:<5.2f} | "
+            f"{l['uplink_kb']:>8.2f} | {l['downlink_kb']:>9.2f} | {l['kem_kb']:>6.2f} | "
+            f"{l['dsa_kb']:>6.2f} | {l['aead_kb']:>7.2f} | {l['total_kb']:>9.2f} | {r['energy_mj']:>9.2f}"
+        )
+    print("=" * 138)
+
+    # Generate 3-panel plot: Accuracy (mean ± SD), Stacked Byte Budget, Cumulative Energy
+    fig, axes = plt.subplots(1, 3, figsize=(16.5, 5.0))
     colors = {"classical_ecdh": "#64748b", "naive_pqc": "#dc2626", "aq_pqfl": "#0d9488"}
 
-    for key, label in modes.items():
-        h = results[key]
-        axes[0].plot(h["round"], h["accuracy"], marker="o", label=key, color=colors[key])
-        axes[1].plot(h["round"], np.cumsum(h["mtu_fragments"]), marker="s", label=key, color=colors[key])
-        axes[2].plot(h["round"], np.cumsum(h["energy_mj"]), marker="^", label=key, color=colors[key])
+    for r in rows:
+        rounds_x = r["runs"][0]["round"]
+        acc_mat = np.array([run["accuracy"] for run in r["runs"]], dtype=np.float64)
+        mean_acc = acc_mat.mean(axis=0)
+        sd_acc = acc_mat.std(axis=0, ddof=1) if len(r["runs"]) > 1 else np.zeros_like(mean_acc)
+        axes[0].plot(rounds_x, mean_acc, marker="o", markersize=4, label=r["key"], color=colors[r["key"]])
+        if len(r["runs"]) > 1:
+            axes[0].fill_between(rounds_x, mean_acc - sd_acc, mean_acc + sd_acc, color=colors[r["key"]], alpha=0.16)
 
-    axes[0].set_title("Global Model Accuracy (%)")
+    axes[0].set_title(f"Global Accuracy (mean ± SD, n={len(seeds)} seeds)")
     axes[0].set_xlabel("Federated Round")
     axes[0].set_ylabel("Accuracy (%)")
     axes[0].grid(True, alpha=0.3)
+    axes[0].legend(loc="lower right", fontsize=8)
 
-    axes[1].set_title("Cumulative 127B MTU Fragments")
-    axes[1].set_xlabel("Federated Round")
-    axes[1].set_ylabel("6LoWPAN Frames Sent")
-    axes[1].grid(True, alpha=0.3)
+    # Panel 2: Stacked bidirectional wire byte budget breakdown (KB)
+    x_pos = np.arange(len(rows))
+    short_names = ["Classical ECDH\n(F32+zlib)", "Naive PQC\n(F32+zlib)", "AQ-PQFL\n(Top-K+INT8+zlib)"]
+    comp_specs = [
+        ("downlink_kb", "Downlink Model", "#94a3b8"),
+        ("uplink_kb", "Uplink Payload", "#0d9488"),
+        ("dsa_kb", "ML-DSA-65 Sig", "#f59e0b"),
+        ("kem_kb", "ML-KEM-768 HS", "#dc2626"),
+        ("aead_kb", "AEAD+Header", "#1d4ed8"),
+    ]
+    bottom = np.zeros(len(rows))
+    for field, lbl, col in comp_specs:
+        vals = np.array([r["ledger"].as_kb_dict()[field] for r in rows])
+        axes[1].bar(x_pos, vals, bottom=bottom, label=lbl, color=col, edgecolor="white", linewidth=0.5)
+        bottom += vals
+    for i, total in enumerate(bottom):
+        axes[1].text(i, total + bottom.max() * 0.02, f"{total:,.0f} KB", ha="center", va="bottom", fontsize=8, fontweight="bold")
+    axes[1].set_xticks(x_pos)
+    axes[1].set_xticklabels(short_names, fontsize=8.5)
+    axes[1].set_ylabel("Total Bidirectional Wire Data (KB)")
+    axes[1].set_title("Exact Byte Budget Breakdown (All Components)")
+    axes[1].set_ylim(0, bottom.max() * 1.2)
+    axes[1].grid(True, axis="y", alpha=0.3)
+    axes[1].legend(loc="upper right", fontsize=7.5)
 
-    axes[2].set_title("Cumulative IoT Radio Energy (mJ)")
+    # Panel 3: Cumulative radio energy (mean across seeds)
+    for r in rows:
+        rounds_x = r["runs"][0]["round"]
+        e_mat = np.array([np.cumsum(run["energy_mj"]) for run in r["runs"]], dtype=np.float64)
+        axes[2].plot(rounds_x, e_mat.mean(axis=0), marker="^", markersize=4, label=r["key"], color=colors[r["key"]])
+    axes[2].set_title("Cumulative Radio Energy (mJ, bidirectional)")
     axes[2].set_xlabel("Federated Round")
     axes[2].set_ylabel("Energy Consumed (mJ)")
     axes[2].grid(True, alpha=0.3)
     axes[2].legend(loc="upper left", fontsize=8)
 
     fig.suptitle(
-        f"AQ-PQFL Benchmark — {args.dataset.upper()} (Dirichlet α={args.alpha}, "
-        f"{args.clients} clients, {args.rounds} rounds)",
+        f"AQ-PQFL Apples-to-Apples Byte-Budget Study — {args.dataset.upper()} "
+        f"(α={args.alpha}, {args.clients} clients, {args.rounds} rounds, {len(seeds)} seeds)",
         fontsize=12,
-        y=1.02,
+        y=1.03,
     )
     plt.tight_layout()
     plt.savefig("benchmark_results.png", dpi=200, bbox_inches="tight")
-    print("Saved plots to benchmark_results.png and metrics to benchmark_summary.csv")
+    print("Saved benchmark_results.png and benchmark_summary.csv")
 
 
 if __name__ == "__main__":

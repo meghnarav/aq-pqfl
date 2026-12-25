@@ -1,15 +1,15 @@
 """
 Issue #2: Compression Ablation & Symmetric AEAD Cipher Benchmark for AQ-PQFL.
 
-Part A — Compression Ablation (all using cached ML-KEM-768 K=5 + AES-256-GCM):
-  1. Float32 (uncompressed baseline)
-  2. Top-K only (top_k_ratio=0.20, float32 values)
-  3. INT8 only (all weights, symmetric int8 quantization)
-  4. Top-K + INT8 (full AQ-PQFL compression)
+All four compression variants use identical cryptographic framing:
+  - zlib-compressed payloads (apples-to-apples; Float32 baseline is NOT uncompressed)
+  - cached ML-KEM-768 (K=5) + HKDF-SHA256 + AES-256-GCM with header AAD
+  - ML-DSA-65 signatures over `header || nonce || ciphertext`
+  - exact downlink global model broadcast accounting via shared `ByteLedger`
 
-Part B — Symmetric Cipher Comparison on real compressed AQ-PQFL payloads:
-  - AES-256-GCM vs. ChaCha20-Poly1305 (via `cryptography`)
-  - Reports encrypt/decrypt latency (ms), framing overhead (bytes/KB), throughput (MB/s)
+Part B benchmarks AES-256-GCM vs. ChaCha20-Poly1305 on Apple Silicon / host CPU.
+Note: host CPU throughput reflects hardware AES acceleration where present,
+not constrained microcontrollers lacking AES instructions.
 
 Outputs: ablation_summary.csv, cipher_comparison.csv, ablation_results.png
 """
@@ -26,15 +26,11 @@ import numpy as np
 import torch
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
 
+from accounting import ACCOUNTING_CSV_COLUMNS, ByteLedger
+from compression import compress_gradients, decompress_gradients, profile_iot_radio
 from model_and_data import load_federated_dataset, print_distribution_summary
-from pqc_crypto import PQCSessionManager
-from compression import (
-    compress_gradients,
-    decompress_gradients,
-    profile_iot_radio,
-    serialize_raw_gradients,
-)
-from run_benchmark import evaluate_global, train_local_client
+from pqc_crypto import MLDSASigner, PQCSessionManager
+from run_benchmark import compute_model_digest, evaluate_global, train_local_client
 
 
 def run_ablation_variant(
@@ -56,18 +52,27 @@ def run_ablation_variant(
     client_weights = np.array([len(loader.dataset) for loader in client_loaders], dtype=np.float64)
     client_weights /= client_weights.sum()
     global_model = data["model_fn"]()
+    expected_shapes = {k: tuple(v.shape) for k, v in global_model.state_dict().items()}
 
-    agents = [PQCSessionManager(kem_alg="ML-KEM-768", rotation_interval=5) for _ in range(num_clients)]
+    agents = [
+        PQCSessionManager(kem_alg="ML-KEM-768", rotation_interval=5, client_id=f"client-{i}")
+        for i in range(num_clients)
+    ]
+    signers = [MLDSASigner("ML-DSA-65") for _ in range(num_clients)]
+    registry = {f"client-{i}": signers[i].public_key for i in range(num_clients)}
 
-    total_wire_bytes = 0
+    ledger = ByteLedger()
     total_fragments = 0
     total_energy_mj = 0.0
     total_crypto_ms = 0.0
     acc_history = []
     collected_payloads: list[bytes] = []
 
-    for _rnd in range(1, num_rounds + 1):
+    for rnd in range(1, num_rounds + 1):
         round_deltas = []
+        model_digest = compute_model_digest(global_model)
+        dl_blob_len = len(compress_gradients(global_model.state_dict(), top_k_ratio=1.0, quantize_int8=False))
+
         for cid in range(num_clients):
             delta = train_local_client(
                 global_model,
@@ -76,33 +81,52 @@ def run_ablation_variant(
                 lr=data["lr"],
             )
 
-            if variant_key == "float32":
-                payload = serialize_raw_gradients(delta)
-                recovered_delta = delta
+            if variant_key == "float32_zlib":
+                payload = compress_gradients(delta, top_k_ratio=1.0, quantize_int8=False)
             elif variant_key == "topk_only":
                 payload = compress_gradients(delta, top_k_ratio=top_k_ratio, quantize_int8=False)
-                recovered_delta = None
             elif variant_key == "int8_only":
                 payload = compress_gradients(delta, top_k_ratio=1.0, quantize_int8=True)
-                recovered_delta = None
             elif variant_key == "topk_int8":
                 payload = compress_gradients(delta, top_k_ratio=top_k_ratio, quantize_int8=True)
-                recovered_delta = None
             else:
                 raise ValueError(f"Unknown variant: {variant_key}")
 
-            crypto_res = agents[cid].encrypt_payload(payload)
-            decrypted_blob = agents[cid].decrypt_payload(crypto_res["packet_bytes"])
-            if recovered_delta is None:
-                recovered_delta = decompress_gradients(decrypted_blob)
+            crypto_res = agents[cid].encrypt_payload(
+                payload, client_id=f"client-{cid}", round_num=rnd, model_hash=model_digest
+            )
+            sig, sign_ms = signers[cid].sign_packet(
+                crypto_res["header_bytes"], crypto_res["nonce"], crypto_res["ciphertext"]
+            )
+            valid, verify_ms = MLDSASigner.verify_packet(
+                crypto_res["header_bytes"],
+                crypto_res["nonce"],
+                crypto_res["ciphertext"],
+                sig,
+                registry[f"client-{cid}"],
+            )
+            assert valid, "Signature verification failed"
+            decrypted_blob = agents[cid].decrypt_payload(
+                crypto_res["packet_bytes"],
+                expected_client_id=f"client-{cid}",
+                expected_round=rnd,
+                expected_model_hash=model_digest,
+            )
+            recovered_delta = decompress_gradients(decrypted_blob, expected_shapes=expected_shapes)
             if variant_key == "topk_int8":
                 collected_payloads.append(payload)
 
-            radio = profile_iot_radio(crypto_res["total_wire_bytes"], mtu_bytes=127)
-            total_wire_bytes += crypto_res["total_wire_bytes"]
+            entry = ledger.add(
+                uplink_payload_bytes=len(payload),
+                downlink_model_bytes=dl_blob_len,
+                kem_handshake_bytes=crypto_res["handshake_bytes"],
+                dsa_signature_bytes=len(sig),
+                aead_framing_bytes=crypto_res["framing_bytes"],
+            )
+            radio = profile_iot_radio(entry["total_wire_bytes"], mtu_bytes=127)
             total_fragments += radio["mtu_fragments"]
             total_energy_mj += radio["radio_energy_mj"]
-            total_crypto_ms += crypto_res["crypto_ms"]
+            total_crypto_ms += crypto_res["crypto_ms"] + sign_ms + verify_ms
             round_deltas.append(recovered_delta)
 
         new_state = global_model.state_dict()
@@ -118,8 +142,8 @@ def run_ablation_variant(
         "key": variant_key,
         "final_accuracy": acc_history[-1],
         "acc_history": acc_history,
-        "total_wire_kb": round(total_wire_bytes / 1024.0, 2),
-        "avg_update_kb": round((total_wire_bytes / num_updates) / 1024.0, 2),
+        "ledger": ledger,
+        "avg_uplink_kb": round((ledger.uplink_payload_bytes / num_updates) / 1024.0, 2),
         "mtu_fragments": total_fragments,
         "energy_mj": round(total_energy_mj, 2),
         "crypto_ms": round(total_crypto_ms, 2),
@@ -134,39 +158,31 @@ def benchmark_ciphers(payloads: list[bytes], repeats: int = 20) -> list[dict]:
         ("AES-256-GCM", AESGCM(key)),
         ("ChaCha20-Poly1305", ChaCha20Poly1305(key)),
     ]
-    # Pre-generate nonces so RNG overhead doesn't skew AEAD timing
-    sample_payloads = payloads
-    nonces = [os.urandom(12) for _ in range(len(sample_payloads))]
-    total_plain_bytes_single = sum(len(p) for p in sample_payloads)
-    total_plain_bytes_all = total_plain_bytes_single * repeats
-    total_plain_mb = total_plain_bytes_all / (1024.0 * 1024.0)
-    num_ops = len(sample_payloads) * repeats
+    nonces = [os.urandom(12) for _ in range(len(payloads))]
+    aad = b"AQP1-benchmark-aad"
+    total_plain_mb = (sum(len(p) for p in payloads) * repeats) / (1024.0 * 1024.0)
+    num_ops = len(payloads) * repeats
 
     results = []
     for name, aead in ciphers:
-        # Warmup
-        for p, n in zip(sample_payloads[:5], nonces[:5]):
-            ct = aead.encrypt(n, p, None)
-            _ = aead.decrypt(n, ct, None)
+        for p, n in zip(payloads[:5], nonces[:5]):
+            ct = aead.encrypt(n, p, aad)
+            _ = aead.decrypt(n, ct, aad)
 
-        # Encrypt timing
         t0 = time.perf_counter()
         ciphertexts = []
         for _ in range(repeats):
-            cts = [aead.encrypt(n, p, None) for p, n in zip(sample_payloads, nonces)]
-            ciphertexts = cts
+            ciphertexts = [aead.encrypt(n, p, aad) for p, n in zip(payloads, nonces)]
         enc_sec = time.perf_counter() - t0
 
-        # Sanity check overhead (12B nonce + 16B tag = 28B per message)
-        tag_overhead_per_msg = len(ciphertexts[0]) - len(sample_payloads[0])
+        tag_overhead_per_msg = len(ciphertexts[0]) - len(payloads[0])
         msg_overhead_bytes = 12 + tag_overhead_per_msg
-        total_overhead_bytes = sum(12 + (len(ct) - len(p)) for ct, p in zip(ciphertexts, sample_payloads))
+        total_overhead_bytes = sum(12 + (len(ct) - len(p)) for ct, p in zip(ciphertexts, payloads))
 
-        # Decrypt timing
         t0 = time.perf_counter()
         for _ in range(repeats):
             for n, ct in zip(nonces, ciphertexts):
-                _ = aead.decrypt(n, ct, None)
+                _ = aead.decrypt(n, ct, aad)
         dec_sec = time.perf_counter() - t0
 
         results.append({
@@ -178,7 +194,6 @@ def benchmark_ciphers(payloads: list[bytes], repeats: int = 20) -> list[dict]:
             "avg_dec_ms": round((dec_sec / num_ops) * 1000.0, 4),
             "enc_mb_s": round(total_plain_mb / max(1e-9, enc_sec), 1),
             "dec_mb_s": round(total_plain_mb / max(1e-9, dec_sec), 1),
-            "total_mb": round(total_plain_mb, 2),
         })
 
     return results
@@ -193,26 +208,25 @@ def plot_ablation_and_ciphers(
     num_rounds: int,
 ):
     fig, axes = plt.subplots(1, 3, figsize=(16.5, 5.0))
-
     labels = [r["label"] for r in ablation_rows]
-    wire_kb = [r["total_wire_kb"] for r in ablation_rows]
-    energy_mj = [r["energy_mj"] for r in ablation_rows]
+    uplink_kb = [r["ledger"].as_kb_dict()["uplink_kb"] for r in ablation_rows]
+    avg_up_kb = [r["avg_uplink_kb"] for r in ablation_rows]
     accs = [r["final_accuracy"] for r in ablation_rows]
-    cuts = [r["reduction_pct"] for r in ablation_rows]
+    cuts = [r["uplink_cut_pct"] for r in ablation_rows]
     colors = ["#64748b", "#0ea5e9", "#f59e0b", "#0d9488"]
 
-    # Panel 1: Total Wire Data (KB) + Accuracy & Reduction annotations
-    bars1 = axes[0].bar(labels, wire_kb, color=colors, edgecolor="#0f172a", linewidth=0.5)
-    axes[0].set_title("Wire Data (KB) — Compression Ablation")
-    axes[0].set_ylabel("Total Wire Data (KB)")
+    # Panel 1: Uplink payload KB (apples-to-apples, all zlib-compressed)
+    bars1 = axes[0].bar(labels, uplink_kb, color=colors, edgecolor="#0f172a", linewidth=0.5)
+    axes[0].set_title("Uplink Payload (KB, all zlib-compressed)")
+    axes[0].set_ylabel("Total Uplink Payload (KB)")
     axes[0].grid(True, axis="y", alpha=0.3)
-    axes[0].set_ylim(0, max(wire_kb) * 1.24)
+    axes[0].set_ylim(0, max(uplink_kb) * 1.28)
     axes[0].tick_params(axis="x", labelsize=8.5)
-    for bar, kb, acc, cut in zip(bars1, wire_kb, accs, cuts):
-        tag = f"{kb:,.0f} KB\n({acc:.2f}%)" if cut == 0 else f"{kb:,.0f} KB\n-{cut:.1f}% | {acc:.2f}%"
+    for bar, kb, avg_kb, acc, cut in zip(bars1, uplink_kb, avg_up_kb, accs, cuts):
+        tag = f"{avg_kb:.1f} KB/upd\n({acc:.2f}%)" if cut == 0 else f"{avg_kb:.1f} KB/upd\n-{cut:.1f}% | {acc:.2f}%"
         axes[0].text(
             bar.get_x() + bar.get_width() / 2.0,
-            bar.get_height() + max(wire_kb) * 0.02,
+            bar.get_height() + max(uplink_kb) * 0.02,
             tag,
             ha="center",
             va="bottom",
@@ -220,63 +234,55 @@ def plot_ablation_and_ciphers(
             fontweight="bold" if cut == max(cuts) else "normal",
         )
 
-    # Panel 2: Total Radio Energy (mJ) + 127B fragments
-    frags = [r["mtu_fragments"] for r in ablation_rows]
-    bars2 = axes[1].bar(labels, energy_mj, color=colors, edgecolor="#0f172a", linewidth=0.5)
-    axes[1].set_title("Radio Energy (mJ) & 127B Fragments")
-    axes[1].set_ylabel("Total Radio Energy (mJ)")
+    # Panel 2: Exact bidirectional byte breakdown (showing downlink dominates!)
+    x2 = np.arange(len(ablation_rows))
+    comp_specs = [
+        ("downlink_kb", "Downlink Model", "#94a3b8"),
+        ("uplink_kb", "Uplink Payload", "#0d9488"),
+        ("dsa_kb", "ML-DSA-65 Sig", "#f59e0b"),
+        ("kem_kb", "ML-KEM-768 HS", "#dc2626"),
+        ("aead_kb", "AEAD+Header", "#1d4ed8"),
+    ]
+    bottom = np.zeros(len(ablation_rows))
+    for field, lbl, col in comp_specs:
+        vals = np.array([r["ledger"].as_kb_dict()[field] for r in ablation_rows])
+        axes[1].bar(x2, vals, bottom=bottom, label=lbl, color=col, edgecolor="white", linewidth=0.5)
+        bottom += vals
+    for i, total in enumerate(bottom):
+        axes[1].text(i, total + bottom.max() * 0.02, f"{total:,.0f} KB", ha="center", va="bottom", fontsize=7.5)
+    axes[1].set_xticks(x2)
+    axes[1].set_xticklabels(labels, fontsize=8.5)
+    axes[1].set_ylabel("Total Bidirectional Wire Data (KB)")
+    axes[1].set_title("Total Wire Budget (incl. Downlink & ML-DSA-65)")
+    axes[1].set_ylim(0, bottom.max() * 1.24)
     axes[1].grid(True, axis="y", alpha=0.3)
-    axes[1].set_ylim(0, max(energy_mj) * 1.24)
-    axes[1].tick_params(axis="x", labelsize=8.5)
-    for bar, e, fr in zip(bars2, energy_mj, frags):
-        axes[1].text(
-            bar.get_x() + bar.get_width() / 2.0,
-            bar.get_height() + max(energy_mj) * 0.02,
-            f"{e:,.0f} mJ\n({fr:,} frags)",
-            ha="center",
-            va="bottom",
-            fontsize=7.5,
-        )
+    axes[1].legend(loc="upper right", fontsize=7)
 
-    # Panel 3: Symmetric Cipher Throughput (MB/s)
+    # Panel 3: AEAD Cipher Throughput (host CPU / Apple Silicon caveat noted in title)
     c_names = [r["cipher"] for r in cipher_rows]
-    x = np.arange(len(c_names))
+    x3 = np.arange(len(c_names))
     w = 0.34
     enc_tp = [r["enc_mb_s"] for r in cipher_rows]
     dec_tp = [r["dec_mb_s"] for r in cipher_rows]
-    b_enc = axes[2].bar(x - w / 2, enc_tp, width=w, color="#0d9488", label="Encrypt (MB/s)", edgecolor="#0f172a", linewidth=0.5)
-    b_dec = axes[2].bar(x + w / 2, dec_tp, width=w, color="#1d4ed8", label="Decrypt (MB/s)", edgecolor="#0f172a", linewidth=0.5)
-    axes[2].set_xticks(x)
+    b_enc = axes[2].bar(x3 - w / 2, enc_tp, width=w, color="#0d9488", label="Encrypt (MB/s)", edgecolor="#0f172a", linewidth=0.5)
+    b_dec = axes[2].bar(x3 + w / 2, dec_tp, width=w, color="#1d4ed8", label="Decrypt (MB/s)", edgecolor="#0f172a", linewidth=0.5)
+    axes[2].set_xticks(x3)
     axes[2].set_xticklabels(c_names, fontsize=9)
     axes[2].set_ylabel("Throughput (MB/s)")
-    axes[2].set_title("AEAD Cipher Throughput (Top-K + INT8 Payloads)")
+    axes[2].set_title("AEAD Throughput (Host CPU w/ HW AES)")
     max_tp = max(enc_tp + dec_tp)
-    axes[2].set_ylim(0, max_tp * 1.25)
+    axes[2].set_ylim(0, max_tp * 1.28)
     axes[2].grid(True, axis="y", alpha=0.3)
     axes[2].legend(loc="upper right", fontsize=8)
     for bar, val, r in zip(b_enc, enc_tp, cipher_rows):
-        axes[2].text(
-            bar.get_x() + bar.get_width() / 2.0,
-            bar.get_height() + max_tp * 0.025,
-            f"{val:,.0f} MB/s\n({r['avg_enc_ms']:.3f} ms)",
-            ha="center",
-            va="bottom",
-            fontsize=7.5,
-        )
+        axes[2].text(bar.get_x() + bar.get_width() / 2.0, bar.get_height() + max_tp * 0.025, f"{val:,.0f} MB/s\n({r['avg_enc_ms']:.3f} ms)", ha="center", va="bottom", fontsize=7.5)
     for bar, val, r in zip(b_dec, dec_tp, cipher_rows):
-        axes[2].text(
-            bar.get_x() + bar.get_width() / 2.0,
-            bar.get_height() + max_tp * 0.025,
-            f"{val:,.0f} MB/s\n({r['avg_dec_ms']:.3f} ms)",
-            ha="center",
-            va="bottom",
-            fontsize=7.5,
-        )
+        axes[2].text(bar.get_x() + bar.get_width() / 2.0, bar.get_height() + max_tp * 0.025, f"{val:,.0f} MB/s\n({r['avg_dec_ms']:.3f} ms)", ha="center", va="bottom", fontsize=7.5)
 
     fig.suptitle(
-        f"AQ-PQFL Compression Ablation (Cached ML-KEM-768, K=5) & AEAD Cipher Comparison — "
+        f"AQ-PQFL Sorted-Delta Ablation (ML-KEM-768 K=5 + ML-DSA-65) & Host-CPU AEAD Benchmark — "
         f"{dataset.upper()} (α={alpha}, {num_clients} clients, {num_rounds} rounds)",
-        fontsize=12,
+        fontsize=11.5,
         y=1.03,
     )
     plt.tight_layout()
@@ -308,22 +314,22 @@ def main():
     )
 
     variants = [
-        ("float32", "Float32\n(Baseline)"),
-        ("topk_only", "Top-K\nOnly"),
-        ("int8_only", "INT8\nOnly"),
-        ("topk_int8", "Top-K +\nINT8"),
+        ("float32_zlib", "Float32\n+ zlib"),
+        ("topk_only", "Top-K\n+ zlib"),
+        ("int8_only", "INT8\n+ zlib"),
+        ("topk_int8", "Top-K + INT8\n+ zlib"),
     ]
     plain_names = {
-        "float32": "Float32 (Baseline)",
-        "topk_only": "Top-K only",
-        "int8_only": "INT8 only",
+        "float32_zlib": "Float32 + zlib (Baseline)",
+        "topk_only": "Top-K only (sorted-delta)",
+        "int8_only": "INT8 only (dense)",
         "topk_int8": "Top-K + INT8 (AQ-PQFL)",
     }
 
     ablation_rows = []
     aq_payloads: list[bytes] = []
     for key, label in variants:
-        print(f"\nRunning ablation: {plain_names[key]} (ML-KEM-768, K=5)...")
+        print(f"\nRunning ablation: {plain_names[key]} (ML-KEM-768 K=5 + ML-DSA-65)...")
         row, payloads = run_ablation_variant(
             variant_key=key,
             dataset=args.dataset,
@@ -338,45 +344,43 @@ def main():
         if payloads:
             aq_payloads = payloads
 
-    baseline_kb = ablation_rows[0]["total_wire_kb"]
+    base_uplink_kb = ablation_rows[0]["ledger"].as_kb_dict()["uplink_kb"]
+    base_total_kb = ablation_rows[0]["ledger"].as_kb_dict()["total_kb"]
     for row in ablation_rows:
-        row["reduction_pct"] = round((1.0 - row["total_wire_kb"] / baseline_kb) * 100.0, 2)
+        kb = row["ledger"].as_kb_dict()
+        row["uplink_cut_pct"] = round((1.0 - kb["uplink_kb"] / base_uplink_kb) * 100.0, 2)
+        row["total_cut_pct"] = round((1.0 - kb["total_kb"] / base_total_kb) * 100.0, 2)
 
     with open("ablation_summary.csv", "w", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow([
-            "Variant",
-            "Final Accuracy (%)",
-            "Total Wire Data (KB)",
-            "Reduction vs Float32 (%)",
-            "Avg Update Size (KB)",
-            "Total 127B MTU Fragments",
-            "Total Radio Energy (mJ)",
-            "Total Crypto Time (ms)",
-        ])
-        for r in ablation_rows:
-            writer.writerow([
-                r["plain_name"],
-                r["final_accuracy"],
-                r["total_wire_kb"],
-                r["reduction_pct"],
-                r["avg_update_kb"],
-                r["mtu_fragments"],
-                r["energy_mj"],
-                r["crypto_ms"],
-            ])
-
-    print("\n" + "=" * 108)
-    print(f"{'Variant':<26} | {'Acc (%)':>7} | {'Data (KB)':>10} | {'Cut %':>7} | {'Avg KB':>7} | {'Fragments':>9} | {'Energy (mJ)':>11}")
-    print("-" * 108)
-    for r in ablation_rows:
-        print(
-            f"{r['plain_name']:<26} | {r['final_accuracy']:>7.2f} | {r['total_wire_kb']:>10.2f} | "
-            f"{r['reduction_pct']:>6.2f}% | {r['avg_update_kb']:>7.2f} | {r['mtu_fragments']:>9d} | {r['energy_mj']:>11.2f}"
+        writer.writerow(
+            ["Variant", "Final Accuracy (%)", "Avg Uplink (KB)", "Uplink Cut vs Float32+zlib (%)", "Total Cut (%)"]
+            + ACCOUNTING_CSV_COLUMNS
+            + ["Total 127B MTU Fragments", "Total Radio Energy (mJ)", "Total Crypto Time (ms)"]
         )
-    print("=" * 108)
+        for r in ablation_rows:
+            writer.writerow(
+                [r["plain_name"], r["final_accuracy"], r["avg_uplink_kb"], r["uplink_cut_pct"], r["total_cut_pct"]]
+                + r["ledger"].as_kb_row()
+                + [r["mtu_fragments"], r["energy_mj"], r["crypto_ms"]]
+            )
 
-    print(f"\nBenchmarking AEAD ciphers on {len(aq_payloads)} compressed payloads x {args.cipher_repeats} repeats...")
+    print("\n" + "=" * 134)
+    print(
+        f"{'Variant':<26} | {'Acc %':>6} | {'Avg Up':>7} | {'Up Cut':>7} | {'Up KB':>8} | "
+        f"{'Down KB':>9} | {'KEM KB':>6} | {'DSA KB':>6} | {'AEAD KB':>7} | {'Total KB':>9} | {'Energy mJ':>9}"
+    )
+    print("-" * 134)
+    for r in ablation_rows:
+        l = r["ledger"].as_kb_dict()
+        print(
+            f"{r['plain_name']:<26} | {r['final_accuracy']:>6.2f} | {r['avg_uplink_kb']:>7.2f} | "
+            f"{r['uplink_cut_pct']:>6.2f}% | {l['uplink_kb']:>8.2f} | {l['downlink_kb']:>9.2f} | "
+            f"{l['kem_kb']:>6.2f} | {l['dsa_kb']:>6.2f} | {l['aead_kb']:>7.2f} | {l['total_kb']:>9.2f} | {r['energy_mj']:>9.2f}"
+        )
+    print("=" * 134)
+
+    print(f"\nBenchmarking AEAD ciphers on {len(aq_payloads)} sorted-delta payloads x {args.cipher_repeats} repeats (host CPU)...")
     cipher_rows = benchmark_ciphers(aq_payloads, repeats=args.cipher_repeats)
 
     with open("cipher_comparison.csv", "w", newline="") as f:
@@ -390,6 +394,7 @@ def main():
             "Avg Decrypt Time (ms)",
             "Encrypt Throughput (MB/s)",
             "Decrypt Throughput (MB/s)",
+            "Platform Note",
         ])
         for r in cipher_rows:
             writer.writerow([
@@ -401,20 +406,18 @@ def main():
                 r["avg_dec_ms"],
                 r["enc_mb_s"],
                 r["dec_mb_s"],
+                "Apple Silicon / host CPU (HW AES acceleration; not MCU)",
             ])
 
-    print("\n" + "=" * 104)
-    print(
-        f"{'Cipher':<20} | {'OH/msg (B)':>10} | {'Enc (ms)':>9} | {'Dec (ms)':>9} | "
-        f"{'Enc (MB/s)':>10} | {'Dec (MB/s)':>10}"
-    )
-    print("-" * 104)
+    print("\n" + "=" * 96)
+    print(f"{'Cipher':<20} | {'OH/msg (B)':>10} | {'Enc (ms)':>9} | {'Dec (ms)':>9} | {'Enc (MB/s)':>10} | {'Dec (MB/s)':>10}")
+    print("-" * 96)
     for r in cipher_rows:
         print(
             f"{r['cipher']:<20} | {r['overhead_per_msg_bytes']:>10d} | {r['avg_enc_ms']:>9.4f} | "
             f"{r['avg_dec_ms']:>9.4f} | {r['enc_mb_s']:>10.1f} | {r['dec_mb_s']:>10.1f}"
         )
-    print("=" * 104)
+    print("=" * 96)
 
     plot_ablation_and_ciphers(
         ablation_rows, cipher_rows, args.dataset, args.alpha, args.clients, args.rounds

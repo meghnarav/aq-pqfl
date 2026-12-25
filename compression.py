@@ -1,9 +1,10 @@
 """
-Model Gradient Compression (Top-K Sparsification + INT8 Quantization)
+Model Gradient Compression (Sorted-Delta Top-K Sparsification + INT8 Quantization)
 and Constrained IoT Network MTU / Radio Energy Profiler.
 
-Uses a strict, versioned binary format (`struct` + raw little-endian NumPy bytes,
-with optional `zlib` compression and hard decompression limits). No `pickle`.
+Uses a strict, versioned binary format (`struct` + raw little-endian NumPy bytes
+and unsigned LEB128 delta-encoded sorted indices, with optional `zlib` compression
+and hard decompression limits). No `pickle`.
 """
 
 import math
@@ -20,6 +21,7 @@ FORMAT_VERSION = 1
 FLAG_QUANTIZED = 1 << 0
 FLAG_SPARSE = 1 << 1
 FLAG_IDX_UINT16 = 1 << 2
+FLAG_IDX_DELTA_VARINT = 1 << 3
 
 # Security bounds to prevent decompression bombs and malformed allocations.
 MAX_COMPRESSED_BYTES = 2 * 1024 * 1024       # 2 MiB max input blob
@@ -28,6 +30,68 @@ MAX_LAYERS = 256
 MAX_NAME_LEN = 256
 MAX_NDIM = 8
 MAX_ELEMENTS_PER_LAYER = 2_000_000
+
+
+def _encode_varint_deltas(sorted_idx: np.ndarray) -> bytes:
+    """Encodes strictly increasing non-negative indices as delta unsigned LEB128 varints."""
+    if sorted_idx.size == 0:
+        return b""
+    deltas = np.empty(sorted_idx.size, dtype=np.int64)
+    deltas[0] = int(sorted_idx[0])
+    if sorted_idx.size > 1:
+        deltas[1:] = np.diff(sorted_idx)
+        if np.any(deltas[1:] <= 0):
+            raise ValueError("Sparse indices must be strictly increasing for delta encoding")
+
+    out = bytearray()
+    for val in deltas.tolist():
+        if val < 0:
+            raise ValueError("Negative index delta")
+        while True:
+            byte = val & 0x7F
+            val >>= 7
+            if val:
+                out.append(byte | 0x80)
+            else:
+                out.append(byte)
+                break
+    return bytes(out)
+
+
+def _decode_varint_deltas(buf: bytes, offset: int, count: int, numel: int) -> tuple[np.ndarray, int]:
+    """Decodes `count` LEB128 index deltas with strict monotonicity and bounds checks."""
+    indices = np.empty(count, dtype=np.int64)
+    buf_len = len(buf)
+    prev = -1
+
+    for i in range(count):
+        val = 0
+        shift = 0
+        while True:
+            if offset >= buf_len:
+                raise ValueError("Truncated varint index stream")
+            byte = buf[offset]
+            offset += 1
+            val |= (byte & 0x7F) << shift
+            if not (byte & 0x80):
+                break
+            shift += 7
+            if shift > 35:
+                raise ValueError("Varint index delta overflow")
+
+        if i == 0:
+            idx = val
+        else:
+            if val == 0:
+                raise ValueError("Duplicate sparse index detected (zero delta)")
+            idx = prev + val
+
+        if idx < 0 or idx >= numel:
+            raise ValueError(f"Out-of-bounds sparse index {idx} (numel={numel})")
+        indices[i] = idx
+        prev = idx
+
+    return indices, offset
 
 
 def _encode_layers_binary(
@@ -63,14 +127,10 @@ def _encode_layers_binary(
         flags = 0
         if top_k_ratio < 1.0 and numel > 10:
             k = max(1, int(numel * top_k_ratio))
-            idx = np.argpartition(np.abs(flat), -k)[-k:]
+            idx = np.sort(np.argpartition(np.abs(flat), -k)[-k:].astype(np.int64))
             vals = flat[idx]
-            flags |= FLAG_SPARSE
-            if numel <= 65535:
-                idx_bytes = np.asarray(idx, dtype="<u2").tobytes()
-                flags |= FLAG_IDX_UINT16
-            else:
-                idx_bytes = np.asarray(idx, dtype="<u4").tobytes()
+            flags |= FLAG_SPARSE | FLAG_IDX_DELTA_VARINT
+            idx_bytes = _encode_varint_deltas(idx)
             nnz = int(vals.size)
         else:
             idx_bytes = b""
@@ -103,8 +163,8 @@ def compress_gradients(
     state_diff: dict, top_k_ratio: float = 0.15, quantize_int8: bool = True
 ) -> bytes:
     """
-    Applies Top-K gradient sparsification and symmetric INT8 quantization,
-    then packs into a strict binary stream compressed with zlib.
+    Applies sorted-delta Top-K gradient sparsification and/or symmetric INT8
+    quantization, then packs into a strict binary stream compressed with zlib.
     """
     raw_bytes = _encode_layers_binary(
         state_diff,
@@ -116,7 +176,7 @@ def compress_gradients(
 
 
 def serialize_raw_gradients(state_diff: dict) -> bytes:
-    """Baseline uncompressed Float32 serialization using the strict binary format."""
+    """Uncompressed Float32 serialization using the strict binary format."""
     return _encode_layers_binary(
         state_diff,
         top_k_ratio=1.0,
@@ -153,7 +213,6 @@ def _safe_decompress(
             )
         return blob, MAGIC_RAW
 
-    # Reject anything that is not a valid bounded zlib stream carrying MAGIC_COMPRESSED.
     decomp = zlib.decompressobj()
     try:
         raw = decomp.decompress(blob, max_length=max_decompressed_bytes + 1)
@@ -185,7 +244,7 @@ def decompress_gradients(
     """
     Safely reconstructs float32 state_dict delta tensors from the strict binary
     payload (zlib-compressed `AQFL` or raw `AQFR`). Raises ValueError on any
-    crafted, pickle, oversized, non-finite, out-of-bounds, or malformed input.
+    crafted, pickle, oversized, non-finite, out-of-bounds, duplicate, or malformed input.
     """
     raw, expected_magic = _safe_decompress(blob, max_compressed_bytes, max_decompressed_bytes)
 
@@ -198,6 +257,7 @@ def decompress_gradients(
     if num_layers > MAX_LAYERS:
         raise ValueError(f"Layer count {num_layers} exceeds limit {MAX_LAYERS}")
 
+    known_flags = FLAG_QUANTIZED | FLAG_SPARSE | FLAG_IDX_UINT16 | FLAG_IDX_DELTA_VARINT
     reconstructed: dict[str, torch.Tensor] = {}
 
     for _ in range(num_layers):
@@ -216,7 +276,7 @@ def decompress_gradients(
 
         meta_b, offset = _read_exact(raw, offset, 2, "layer flags/ndim")
         flags, ndim = struct.unpack("!BB", meta_b)
-        if flags & ~(FLAG_QUANTIZED | FLAG_SPARSE | FLAG_IDX_UINT16):
+        if flags & ~known_flags:
             raise ValueError(f"Unknown layer flags for '{name}': {flags:#x}")
         if ndim < 1 or ndim > MAX_NDIM:
             raise ValueError(f"Invalid ndim={ndim} for layer '{name}'")
@@ -247,21 +307,27 @@ def decompress_gradients(
         is_quantized = bool(flags & FLAG_QUANTIZED)
         is_sparse = bool(flags & FLAG_SPARSE)
         idx_is_u16 = bool(flags & FLAG_IDX_UINT16)
+        idx_is_varint = bool(flags & FLAG_IDX_DELTA_VARINT)
 
         if is_sparse:
             if nnz == 0 or nnz > numel:
                 raise ValueError(f"Invalid sparse nnz={nnz} for '{name}' (numel={numel})")
-            if idx_is_u16 and numel > 65535:
-                raise ValueError(f"uint16 index flag invalid for numel={numel} in '{name}'")
-            idx_dtype = np.dtype("<u2" if idx_is_u16 else "<u4")
-            idx_b, offset = _read_exact(raw, offset, nnz * idx_dtype.itemsize, "sparse indices")
-            idx = np.frombuffer(idx_b, dtype=idx_dtype).astype(np.int64)
-            if np.any(idx >= numel):
-                raise ValueError(f"Out-of-bounds sparse index detected in layer '{name}'")
-            if np.unique(idx).size != idx.size:
-                raise ValueError(f"Duplicate sparse indices detected in layer '{name}'")
+            if idx_is_varint and idx_is_u16:
+                raise ValueError(f"Conflicting sparse index encoding flags in '{name}'")
+            if idx_is_varint:
+                idx, offset = _decode_varint_deltas(raw, offset, nnz, numel)
+            else:
+                if idx_is_u16 and numel > 65535:
+                    raise ValueError(f"uint16 index flag invalid for numel={numel} in '{name}'")
+                idx_dtype = np.dtype("<u2" if idx_is_u16 else "<u4")
+                idx_b, offset = _read_exact(raw, offset, nnz * idx_dtype.itemsize, "sparse indices")
+                idx = np.frombuffer(idx_b, dtype=idx_dtype).astype(np.int64)
+                if np.any(idx >= numel):
+                    raise ValueError(f"Out-of-bounds sparse index detected in layer '{name}'")
+                if np.unique(idx).size != idx.size:
+                    raise ValueError(f"Duplicate sparse indices detected in layer '{name}'")
         else:
-            if idx_is_u16:
+            if idx_is_u16 or idx_is_varint:
                 raise ValueError(f"Index width flag set on dense layer '{name}'")
             if nnz != numel:
                 raise ValueError(f"Dense nnz={nnz} != numel={numel} for '{name}'")
@@ -304,18 +370,17 @@ def profile_iot_radio(
     packet_loss_rate: float = 0.03,
 ) -> dict:
     """
-    Models IEEE 802.15.4 / 6LoWPAN frame fragmentation and radio transmission energy.
-    Default specs reflect CC2420 / nRF52840 2.4 GHz IoT transceivers (250 kbps, 127B MTU).
+    Models application-layer fragmentation (default 102B payload = 127B - 25B header)
+    and simplified radio transmission energy (CC2420 / nRF52840-class 250 kbps transceiver).
     """
     usable_payload_per_frame = max(1, mtu_bytes - header_overhead)
     base_fragments = math.ceil(total_wire_bytes / usable_payload_per_frame)
 
-    # Expected retransmissions under wireless frame loss
     expected_fragments = base_fragments / max(0.1, (1.0 - packet_loss_rate))
     total_air_bytes = expected_fragments * mtu_bytes
 
     tx_time_sec = (total_air_bytes * 8.0) / (bitrate_kbps * 1000.0)
-    energy_mj = tx_power_mw * tx_time_sec  # mW * s = mJ
+    energy_mj = tx_power_mw * tx_time_sec
 
     return {
         "mtu_fragments": base_fragments,
