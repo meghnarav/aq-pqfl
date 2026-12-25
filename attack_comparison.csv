@@ -1,5 +1,5 @@
-Scenario,Architecture,Final Accuracy (%),Acc Delta vs Normal (%),Malicious Attempted,Malicious Rejected,Malicious Accepted,Rejection Rate (%),Eavesdropped Ciphertext (KB),ML-DSA-65 Overhead (KB),Total Energy (mJ),Total Crypto Time (ms)
-normal,Classical / Unauth FL (X25519 + Float32),89.27,0.0,0,0,0,0.0,24732.19,0.0,59737.32,31.75
-normal,AQ-PQFL (ML-KEM-768 + ML-DSA-65 + Top-K + INT8),89.46,0.0,0,0,0,0.0,3872.12,387.77,9362.68,67.83
-attack,Classical / Unauth FL (X25519 + Float32),73.55,-15.72,15,0,15,0.0,27823.71,0.0,67204.49,25.09
-attack,AQ-PQFL (ML-KEM-768 + ML-DSA-65 + Top-K + INT8),89.46,0.0,15,15,0,100.0,4359.93,436.25,10542.52,73.9
+Scenario,Architecture,Final Accuracy (%),Acc Delta vs Normal (%),Malicious Attempted,Malicious Rejected,Malicious Accepted,Rejection Rate (%),Uplink Payload (KB),Downlink Model (KB),KEM Handshake (KB),DSA Signature (KB),AEAD Framing (KB),Total Wire Data (KB),Total Energy (mJ),Total Crypto Time (ms)
+normal,Classical / Unauth FL (X25519 + Float32+zlib),89.27,0.0,0,0,0,0.0,17855.55,22838.83,7.5,0.0,3.28,40705.16,98289.71,39.62
+normal,AQ-PQFL (ML-KEM-768 + ML-DSA-65 + Top-K + INT8 + zlib),89.46,0.0,0,0,0,0.0,1480.56,22800.97,53.25,387.77,13.36,24735.92,59735.11,63.51
+attack,Classical / Unauth FL (X25519 + Float32+zlib),73.55,-15.72,15,0,15,0.0,20638.47,22811.35,8.44,0.0,3.69,43461.95,104947.15,26.74
+attack,AQ-PQFL (ML-KEM-768 + ML-DSA-65 + Top-K + INT8 + zlib),89.46,0.0,15,15,0,100.0,1668.93,22800.97,59.91,436.25,15.03,24981.08,60328.88,65.16

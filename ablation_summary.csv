@@ -1,5 +1,5 @@
-Variant,Final Accuracy (%),Total Wire Data (KB),Reduction vs Float32 (%),Avg Update Size (KB),Total 127B MTU Fragments,Total Radio Energy (mJ),Total Crypto Time (ms)
-Float32 (Baseline),89.27,24777.94,0.0,206.48,248808,59835.38,34.06
-Top-K only,89.4,7131.78,71.22,59.43,71655,17232.19,9.68
-INT8 only,89.3,3576.64,85.57,29.81,35968,8649.88,7.79
-Top-K + INT8 (AQ-PQFL),89.46,3484.35,85.94,29.04,35036,8425.76,8.28
+Variant,Final Accuracy (%),Avg Uplink (KB),Uplink Cut vs Float32+zlib (%),Total Cut (%),Uplink Payload (KB),Downlink Model (KB),KEM Handshake (KB),DSA Signature (KB),AEAD Framing (KB),Total Wire Data (KB),Total 127B MTU Fragments,Total Radio Energy (mJ),Total Crypto Time (ms)
+Float32 + zlib (Baseline),89.27,148.8,0.0,0.0,17855.55,22838.83,53.25,387.77,13.36,41148.76,413164,99361.09,201.95
+Top-K only (sorted-delta),89.4,40.35,72.88,31.72,4841.98,22801.86,53.25,387.77,13.36,28098.22,282145,67852.55,85.59
+INT8 only (dense),89.3,29.0,80.51,34.93,3479.66,22840.22,53.25,387.77,13.36,26774.26,268855,64656.47,73.81
+Top-K + INT8 (AQ-PQFL),89.46,12.34,91.71,39.89,1480.56,22800.97,53.25,387.77,13.36,24735.92,248391,59735.11,60.91
