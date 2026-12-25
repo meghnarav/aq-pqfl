@@ -61,18 +61,23 @@ def run_scenario(
     global_model = data["model_fn"]()
     expected_shapes = {k: tuple(v.shape) for k, v in global_model.state_dict().items()}
 
+    pqc_agents: list[PQCSessionManager] = []
+    ecdh_agents: list[ClassicalECDHManager] = []
+    rogue_pqc: PQCSessionManager | None = None
+    rogue_ecdh: ClassicalECDHManager | None = None
+    signers: list[MLDSASigner] = []
+    registry: dict[str, bytes] = {}
+    rogue_signer: MLDSASigner | None = None
+
     if arch == "classical_unauth":
-        crypto_agents = [ClassicalECDHManager() for _ in range(num_clients)]
-        rogue_crypto = ClassicalECDHManager()
-        signers = None
-        registry = None
-        rogue_signer = None
+        ecdh_agents = [ClassicalECDHManager() for _ in range(num_clients)]
+        rogue_ecdh = ClassicalECDHManager()
     elif arch == "aq_pqfl_mldsa":
-        crypto_agents = [
+        pqc_agents = [
             PQCSessionManager(kem_alg="ML-KEM-768", rotation_interval=5, client_id=f"client-{i}")
             for i in range(num_clients)
         ]
-        rogue_crypto = PQCSessionManager(kem_alg="ML-KEM-768", rotation_interval=5, client_id="client-0")
+        rogue_pqc = PQCSessionManager(kem_alg="ML-KEM-768", rotation_interval=5, client_id="client-0")
         signers = [MLDSASigner("ML-DSA-65") for _ in range(num_clients)]
         registry = {f"client-{i}": signers[i].public_key for i in range(num_clients)}
         rogue_signer = MLDSASigner("ML-DSA-65")
@@ -106,7 +111,7 @@ def run_scenario(
 
             if arch == "aq_pqfl_mldsa":
                 payload = compress_gradients(delta, top_k_ratio=top_k_ratio, quantize_int8=True)
-                crypto_res = crypto_agents[cid].encrypt_payload(
+                crypto_res = pqc_agents[cid].encrypt_payload(
                     payload, client_id=f"client-{cid}", round_num=rnd, model_hash=model_digest
                 )
                 sig, sign_ms = signers[cid].sign_packet(
@@ -129,7 +134,7 @@ def run_scenario(
                 total_crypto_ms += crypto_res["crypto_ms"] + sign_ms + verify_ms
 
                 if valid:
-                    decrypted = crypto_agents[cid].decrypt_payload(
+                    decrypted = pqc_agents[cid].decrypt_payload(
                         crypto_res["packet_bytes"],
                         expected_client_id=f"client-{cid}",
                         expected_round=rnd,
@@ -139,7 +144,7 @@ def run_scenario(
                     accepted_weights.append(float(benign_weights[cid]))
             else:
                 payload = compress_gradients(delta, top_k_ratio=1.0, quantize_int8=False)
-                crypto_res = crypto_agents[cid].encrypt_payload(payload)
+                crypto_res = ecdh_agents[cid].encrypt_payload(payload)
                 entry = ledger.add(
                     uplink_payload_bytes=len(payload),
                     downlink_model_bytes=dl_blob_len,
@@ -159,8 +164,9 @@ def run_scenario(
             poisoned_delta = craft_poisoned_update(benign_deltas_raw, scale=attack_scale)
 
             if arch == "aq_pqfl_mldsa":
+                assert rogue_pqc is not None and rogue_signer is not None
                 p_payload = compress_gradients(poisoned_delta, top_k_ratio=top_k_ratio, quantize_int8=True)
-                p_crypto = rogue_crypto.encrypt_payload(
+                p_crypto = rogue_pqc.encrypt_payload(
                     p_payload, client_id="client-0", round_num=rnd, model_hash=model_digest
                 )
                 p_sig, p_sign_ms = rogue_signer.sign_packet(
@@ -184,13 +190,14 @@ def run_scenario(
 
                 if valid:
                     malicious_accepted += 1
-                    accepted_deltas.append(decompress_gradients(rogue_crypto.decrypt_payload(p_crypto["packet_bytes"]), expected_shapes=expected_shapes))
+                    accepted_deltas.append(decompress_gradients(rogue_pqc.decrypt_payload(p_crypto["packet_bytes"]), expected_shapes=expected_shapes))
                     accepted_weights.append(1.0 / (num_clients + 1))
                 else:
                     malicious_rejected += 1
             else:
+                assert rogue_ecdh is not None
                 p_payload = compress_gradients(poisoned_delta, top_k_ratio=1.0, quantize_int8=False)
-                p_crypto = rogue_crypto.encrypt_payload(p_payload)
+                p_crypto = rogue_ecdh.encrypt_payload(p_payload)
                 p_entry = ledger.add(
                     uplink_payload_bytes=len(p_payload),
                     downlink_model_bytes=0,

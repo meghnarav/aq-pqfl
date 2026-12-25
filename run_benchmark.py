@@ -88,15 +88,18 @@ def run_experiment(
     global_model = data["model_fn"]()
     expected_shapes = {k: tuple(v.shape) for k, v in global_model.state_dict().items()}
 
+    ecdh_agents: list[ClassicalECDHManager] = []
+    pqc_agents: list[PQCSessionManager] = []
+
     if mode == "classical_ecdh":
-        crypto_agents = [ClassicalECDHManager() for _ in range(num_clients)]
+        ecdh_agents = [ClassicalECDHManager() for _ in range(num_clients)]
     elif mode == "naive_pqc":
-        crypto_agents = [
+        pqc_agents = [
             PQCSessionManager(kem_alg="ML-KEM-768", rotation_interval=1, client_id=f"client-{i}")
             for i in range(num_clients)
         ]
     elif mode == "aq_pqfl":
-        crypto_agents = [
+        pqc_agents = [
             PQCSessionManager(kem_alg="ML-KEM-768", rotation_interval=5, client_id=f"client-{i}")
             for i in range(num_clients)
         ]
@@ -139,7 +142,7 @@ def run_experiment(
 
             if mode == "aq_pqfl":
                 payload = compress_gradients(delta, top_k_ratio=0.20, quantize_int8=True)
-                crypto_res = crypto_agents[cid].encrypt_payload(
+                crypto_res = pqc_agents[cid].encrypt_payload(
                     payload, client_id=f"client-{cid}", round_num=rnd, model_hash=model_digest
                 )
                 sig, sign_ms = signers[cid].sign_packet(
@@ -153,7 +156,7 @@ def run_experiment(
                     registry[f"client-{cid}"],
                 )
                 assert valid, "Benign signature failed verification"
-                decrypted_blob = crypto_agents[cid].decrypt_payload(
+                decrypted_blob = pqc_agents[cid].decrypt_payload(
                     crypto_res["packet_bytes"],
                     expected_client_id=f"client-{cid}",
                     expected_round=rnd,
@@ -162,7 +165,7 @@ def run_experiment(
                 recovered_delta = decompress_gradients(decrypted_blob, expected_shapes=expected_shapes)
             elif mode == "naive_pqc":
                 payload = compress_gradients(delta, top_k_ratio=1.0, quantize_int8=False)
-                crypto_res = crypto_agents[cid].encrypt_payload(
+                crypto_res = pqc_agents[cid].encrypt_payload(
                     payload, force_rekey=True, client_id=f"client-{cid}", round_num=rnd, model_hash=model_digest
                 )
                 sig, sign_ms = signers[cid].sign_packet(
@@ -176,7 +179,7 @@ def run_experiment(
                     registry[f"client-{cid}"],
                 )
                 assert valid, "Benign signature failed verification"
-                decrypted_blob = crypto_agents[cid].decrypt_payload(
+                decrypted_blob = pqc_agents[cid].decrypt_payload(
                     crypto_res["packet_bytes"],
                     expected_client_id=f"client-{cid}",
                     expected_round=rnd,
@@ -185,7 +188,7 @@ def run_experiment(
                 recovered_delta = decompress_gradients(decrypted_blob, expected_shapes=expected_shapes)
             else:  # classical_ecdh (apples-to-apples Float32+zlib + ML-DSA-65 signature)
                 payload = compress_gradients(delta, top_k_ratio=1.0, quantize_int8=False)
-                crypto_res = crypto_agents[cid].encrypt_payload(payload)
+                crypto_res = ecdh_agents[cid].encrypt_payload(payload)
                 sig, sign_ms = signers[cid].sign(crypto_res["packet_bytes"])
                 valid, verify_ms = MLDSASigner.verify(
                     crypto_res["packet_bytes"], sig, registry[f"client-{cid}"]
