@@ -75,7 +75,17 @@ def run_experiment(
     num_clients: int = 8,
     num_rounds: int = 15,
     seed: int = 42,
+    downlink_mode: str = "float32",
 ):
+    """
+    Runs a single FL experiment.
+    When `downlink_mode == "int8"`, the server broadcasts the INT8-quantized
+    aggregated global update delta (`compress_gradients(agg_delta, 1.0, True)`)
+    instead of full `Float32+zlib` weights after round 1. Late-joining or
+    dropped clients that miss a round must fall back to a full snapshot.
+    """
+    if downlink_mode not in ("float32", "int8"):
+        raise ValueError(f"Unsupported downlink_mode: {downlink_mode}")
     torch.manual_seed(seed)
     np.random.seed(seed)
     data = load_federated_dataset(
@@ -121,6 +131,8 @@ def run_experiment(
         "air_latency_ms": [],
     }
 
+    prev_agg_delta: dict[str, torch.Tensor] | None = None
+
     for rnd in range(1, num_rounds + 1):
         round_deltas = []
         round_ledger = ByteLedger()
@@ -128,9 +140,14 @@ def run_experiment(
         round_energy_mj = 0.0
         round_latency_ms = 0.0
 
-        # Server broadcasts zlib-compressed global model weights to all clients each round.
+        # Server broadcasts either full Float32+zlib snapshot or INT8-quantized
+        # aggregated update delta (late-joining/dropped clients fall back to full snapshot).
         model_digest = compute_model_digest(global_model)
-        dl_blob_len = len(compress_gradients(global_model.state_dict(), top_k_ratio=1.0, quantize_int8=False))
+        if downlink_mode == "int8" and prev_agg_delta is not None:
+            dl_blob = compress_gradients(prev_agg_delta, top_k_ratio=1.0, quantize_int8=True)
+            dl_blob_len = len(dl_blob)
+        else:
+            dl_blob_len = len(compress_gradients(global_model.state_dict(), top_k_ratio=1.0, quantize_int8=False))
 
         for cid in range(num_clients):
             delta = train_local_client(
@@ -213,12 +230,22 @@ def run_experiment(
 
         # Sample-weighted FedAvg aggregation
         new_state = global_model.state_dict()
+        round_agg_delta: dict[str, torch.Tensor] = {}
         for k in new_state:
             avg_delta = sum(
                 float(client_weights[cid]) * round_deltas[cid][k]
                 for cid in range(num_clients)
             )
+            round_agg_delta[k] = avg_delta
             new_state[k] = new_state[k] + avg_delta
+        if downlink_mode == "int8":
+            # Verify round-trip quantization error when clients apply the INT8 downlink delta
+            q_dl = compress_gradients(round_agg_delta, top_k_ratio=1.0, quantize_int8=True)
+            dec_dl = decompress_gradients(q_dl, expected_shapes=expected_shapes)
+            prev_state = global_model.state_dict()
+            for k in new_state:
+                new_state[k] = prev_state[k] + dec_dl[k]
+            prev_agg_delta = dec_dl
         global_model.load_state_dict(new_state)
 
         acc = evaluate_global(global_model, test_loader)
@@ -272,16 +299,18 @@ def main():
         test_samples=preview["test_samples"],
     )
 
-    modes = {
-        "classical_ecdh": "Classical ECDH + Float32+zlib + ML-DSA-65",
-        "naive_pqc": "Naive Per-Round ML-KEM-768 + Float32+zlib + ML-DSA-65",
-        "aq_pqfl": "AQ-PQFL (Cached ML-KEM K=5 + Top-K + INT8 + zlib + ML-DSA-65)",
-    }
+    modes = [
+        ("classical_ecdh", "float32", "Classical ECDH + Float32+zlib + ML-DSA-65 (F32 DL)"),
+        ("naive_pqc", "float32", "Naive ML-KEM-768 + Float32+zlib + ML-DSA-65 (F32 DL)"),
+        ("aq_pqfl", "float32", "AQ-PQFL (ML-KEM K=5 + Top-K+INT8 + ML-DSA-65, F32 DL)"),
+        ("classical_ecdh", "int8", "Classical ECDH + Float32+zlib + ML-DSA-65 (INT8 DL*)"),
+        ("aq_pqfl", "int8", "AQ-PQFL (ML-KEM K=5 + Top-K+INT8 + ML-DSA-65, INT8 DL*)"),
+    ]
 
-    per_seed: dict[str, list[dict]] = {k: [] for k in modes}
+    per_seed: dict[str, list[dict]] = {f"{k}_{dl}": [] for k, dl, _ in modes}
     for seed in seeds:
         print(f"\n--- Seed {seed} ---")
-        for key, label in modes.items():
+        for key, dl_mode, label in modes:
             print(f"  Running: {label}...")
             h = run_experiment(
                 key,
@@ -290,12 +319,13 @@ def main():
                 num_clients=args.clients,
                 num_rounds=args.rounds,
                 seed=seed,
+                downlink_mode=dl_mode,
             )
-            per_seed[key].append(h)
+            per_seed[f"{key}_{dl_mode}"].append(h)
 
     rows = []
-    for key, label in modes.items():
-        runs = per_seed[key]
+    for key, dl_mode, label in modes:
+        runs = per_seed[f"{key}_{dl_mode}"]
         final_accs = np.array([r["accuracy"][-1] for r in runs], dtype=np.float64)
         avg_ledger = ByteLedger(
             uplink_payload_bytes=int(round(np.mean([r["ledger"].uplink_payload_bytes for r in runs]))),
@@ -307,7 +337,9 @@ def main():
         avg_frags = int(round(np.mean([sum(r["mtu_fragments"]) for r in runs])))
         avg_energy = round(float(np.mean([sum(r["energy_mj"]) for r in runs])), 2)
         rows.append({
-            "key": key,
+            "key": f"{key}_{dl_mode}",
+            "mode": key,
+            "downlink_mode": dl_mode,
             "label": label,
             "acc_mean": round(float(final_accs.mean()), 2),
             "acc_sd": round(float(final_accs.std(ddof=1)) if len(final_accs) > 1 else 0.0, 2),
@@ -348,29 +380,49 @@ def main():
     print("=" * 138)
 
     # Generate 3-panel plot: Accuracy (mean ± SD), Stacked Byte Budget, Cumulative Energy
-    fig, axes = plt.subplots(1, 3, figsize=(16.5, 5.0))
-    colors = {"classical_ecdh": "#64748b", "naive_pqc": "#dc2626", "aq_pqfl": "#0d9488"}
+    fig, axes = plt.subplots(1, 3, figsize=(17.5, 5.2))
+    colors = {
+        "classical_ecdh_float32": "#64748b",
+        "naive_pqc_float32": "#dc2626",
+        "aq_pqfl_float32": "#0d9488",
+        "classical_ecdh_int8": "#94a3b8",
+        "aq_pqfl_int8": "#1d4ed8",
+    }
+    short_legend = {
+        "classical_ecdh_float32": "Classical (F32 DL)",
+        "naive_pqc_float32": "Naive PQC (F32 DL)",
+        "aq_pqfl_float32": "AQ-PQFL (F32 DL)",
+        "classical_ecdh_int8": "Classical (INT8 DL)",
+        "aq_pqfl_int8": "AQ-PQFL (INT8 DL)",
+    }
 
     for r in rows:
         rounds_x = r["runs"][0]["round"]
         acc_mat = np.array([run["accuracy"] for run in r["runs"]], dtype=np.float64)
         mean_acc = acc_mat.mean(axis=0)
         sd_acc = acc_mat.std(axis=0, ddof=1) if len(r["runs"]) > 1 else np.zeros_like(mean_acc)
-        axes[0].plot(rounds_x, mean_acc, marker="o", markersize=4, label=r["key"], color=colors[r["key"]])
+        ls = "--" if r["downlink_mode"] == "int8" else "-"
+        axes[0].plot(rounds_x, mean_acc, marker="o", markersize=3.5, linestyle=ls, label=short_legend[r["key"]], color=colors[r["key"]])
         if len(r["runs"]) > 1:
-            axes[0].fill_between(rounds_x, mean_acc - sd_acc, mean_acc + sd_acc, color=colors[r["key"]], alpha=0.16)
+            axes[0].fill_between(rounds_x, mean_acc - sd_acc, mean_acc + sd_acc, color=colors[r["key"]], alpha=0.10)
 
     axes[0].set_title(f"Global Accuracy (mean ± SD, n={len(seeds)} seeds)")
     axes[0].set_xlabel("Federated Round")
     axes[0].set_ylabel("Accuracy (%)")
     axes[0].grid(True, alpha=0.3)
-    axes[0].legend(loc="lower right", fontsize=8)
+    axes[0].legend(loc="lower right", fontsize=7.5)
 
     # Panel 2: Stacked bidirectional wire byte budget breakdown (KB)
     x_pos = np.arange(len(rows))
-    short_names = ["Classical ECDH\n(F32+zlib)", "Naive PQC\n(F32+zlib)", "AQ-PQFL\n(Top-K+INT8+zlib)"]
+    short_names = [
+        "Classical\n(F32 DL)",
+        "Naive PQC\n(F32 DL)",
+        "AQ-PQFL\n(F32 DL)",
+        "Classical\n(INT8 DL*)",
+        "AQ-PQFL\n(INT8 DL*)",
+    ]
     comp_specs = [
-        ("downlink_kb", "Downlink Model", "#94a3b8"),
+        ("downlink_kb", "Downlink Model/Δ", "#94a3b8"),
         ("uplink_kb", "Uplink Payload", "#0d9488"),
         ("dsa_kb", "ML-DSA-65 Sig", "#f59e0b"),
         ("kem_kb", "ML-KEM-768 HS", "#dc2626"),
@@ -382,31 +434,33 @@ def main():
         axes[1].bar(x_pos, vals, bottom=bottom, label=lbl, color=col, edgecolor="white", linewidth=0.5)
         bottom += vals
     for i, total in enumerate(bottom):
-        axes[1].text(i, total + bottom.max() * 0.02, f"{total:,.0f} KB", ha="center", va="bottom", fontsize=8, fontweight="bold")
+        axes[1].text(i, total + bottom.max() * 0.02, f"{total:,.0f}", ha="center", va="bottom", fontsize=7.8, fontweight="bold")
     axes[1].set_xticks(x_pos)
-    axes[1].set_xticklabels(short_names, fontsize=8.5)
+    axes[1].set_xticklabels(short_names, fontsize=8)
     axes[1].set_ylabel("Total Bidirectional Wire Data (KB)")
-    axes[1].set_title("Exact Byte Budget Breakdown (All Components)")
+    axes[1].set_title("Exact Byte Budget (incl. INT8 Downlink Ablation*)")
     axes[1].set_ylim(0, bottom.max() * 1.2)
     axes[1].grid(True, axis="y", alpha=0.3)
-    axes[1].legend(loc="upper right", fontsize=7.5)
+    axes[1].legend(loc="upper right", fontsize=7.2)
 
     # Panel 3: Cumulative radio energy (mean across seeds)
     for r in rows:
         rounds_x = r["runs"][0]["round"]
         e_mat = np.array([np.cumsum(run["energy_mj"]) for run in r["runs"]], dtype=np.float64)
-        axes[2].plot(rounds_x, e_mat.mean(axis=0), marker="^", markersize=4, label=r["key"], color=colors[r["key"]])
+        ls = "--" if r["downlink_mode"] == "int8" else "-"
+        axes[2].plot(rounds_x, e_mat.mean(axis=0), marker="^", markersize=3.5, linestyle=ls, label=short_legend[r["key"]], color=colors[r["key"]])
     axes[2].set_title("Cumulative Radio Energy (mJ, bidirectional)")
     axes[2].set_xlabel("Federated Round")
     axes[2].set_ylabel("Energy Consumed (mJ)")
     axes[2].grid(True, alpha=0.3)
-    axes[2].legend(loc="upper left", fontsize=8)
+    axes[2].legend(loc="upper left", fontsize=7.5)
 
     fig.suptitle(
-        f"AQ-PQFL Apples-to-Apples Byte-Budget Study — {args.dataset.upper()} "
-        f"(α={args.alpha}, {args.clients} clients, {args.rounds} rounds, {len(seeds)} seeds)",
-        fontsize=12,
-        y=1.03,
+        f"AQ-PQFL Byte-Budget Study w/ INT8 Downlink Ablation — {args.dataset.upper()} "
+        f"(α={args.alpha}, {args.clients} clients, {args.rounds} rounds, {len(seeds)} seeds)\n"
+        "*INT8 DL broadcasts quantized delta after round 1; late-joining/dropped clients fall back to a full snapshot",
+        fontsize=11,
+        y=1.05,
     )
     plt.tight_layout()
     plt.savefig("benchmark_results.png", dpi=200, bbox_inches="tight")
