@@ -116,3 +116,23 @@ python run_attack_eval.py --mode both
 python run_transport_eval.py
 python run_flower_sim.py
 ```
+
+## Running with Docker / OrbStack
+
+The [Dockerfile](Dockerfile) uses a multi-stage `python:3.11-slim` build that compiles `liboqs 0.17.0` from source and installs [requirements.txt](requirements.txt). [docker-compose.yml](docker-compose.yml) runs the suite cleanly and includes an optional `eclipse-mosquitto:2` broker profile for MQTT QoS 1 transport benchmarking over a real container bridge network.
+
+```bash
+# Build image and run the 16 security & byte-conservation tests
+docker compose run --rm aq-pqfl
+
+# Run any benchmark inside the container (outputs persist to the host directory)
+docker compose run --rm aq-pqfl python run_benchmark.py --dataset mnist --alpha 0.5 --rounds 15 --clients 8 --seeds 42,123,2026
+docker compose run --rm aq-pqfl python run_ablation.py
+docker compose run --rm aq-pqfl python run_rotation_sweep.py
+docker compose run --rm aq-pqfl python run_attack_eval.py --mode both
+
+# Run MQTT QoS 1 transport benchmark against an Eclipse Mosquitto container
+docker compose --profile mqtt up --abort-on-container-exit --exit-code-from mqtt-eval
+docker compose --profile mqtt down
+```
+
