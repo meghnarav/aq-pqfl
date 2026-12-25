@@ -392,6 +392,82 @@ class MLDSASigner:
         """Verifies canonical `header || nonce || ciphertext`."""
         return MLDSASigner.verify(header_bytes + nonce + ciphertext, signature, public_key, sig_alg)
 
+    def sign_server_kem_pk(
+        self,
+        server_round: int,
+        key_epoch: int,
+        target_id: str,
+        server_kem_pk: bytes,
+    ) -> tuple[bytes, float]:
+        """Signs a server ML-KEM-768 public key bound to round, epoch, and target client."""
+        msg = build_server_kem_message(server_round, key_epoch, target_id, server_kem_pk)
+        return self.sign(msg)
+
+    @staticmethod
+    def verify_server_kem_pk(
+        server_round: int,
+        key_epoch: int,
+        target_id: str,
+        server_kem_pk: bytes,
+        signature: bytes,
+        server_public_key: bytes,
+        sig_alg: str = "ML-DSA-65",
+    ) -> tuple[bool, float]:
+        """Verifies a server-signed ML-KEM-768 public key."""
+        msg = build_server_kem_message(server_round, key_epoch, target_id, server_kem_pk)
+        return MLDSASigner.verify(msg, signature, server_public_key, sig_alg)
+
+    def sign_server_model(
+        self,
+        server_round: int,
+        key_epoch: int,
+        model_hash: bytes,
+    ) -> tuple[bytes, float]:
+        """Signs a broadcast global model SHA-256 hash bound to round and key epoch."""
+        msg = build_server_model_message(server_round, key_epoch, model_hash)
+        return self.sign(msg)
+
+    @staticmethod
+    def verify_server_model(
+        server_round: int,
+        key_epoch: int,
+        model_hash: bytes,
+        signature: bytes,
+        server_public_key: bytes,
+        sig_alg: str = "ML-DSA-65",
+    ) -> tuple[bool, float]:
+        """Verifies a server-signed global model hash."""
+        msg = build_server_model_message(server_round, key_epoch, model_hash)
+        return MLDSASigner.verify(msg, signature, server_public_key, sig_alg)
+
+
+def build_server_kem_message(
+    server_round: int,
+    key_epoch: int,
+    target_id: str,
+    server_kem_pk: bytes,
+) -> bytes:
+    """Domain-separated canonical message for server ML-KEM public key authentication."""
+    tid_b = target_id.encode("utf-8")
+    return (
+        b"AQSRV-KEM|v1|"
+        + struct.pack("!IIH", server_round, key_epoch, len(tid_b))
+        + tid_b
+        + struct.pack("!H", len(server_kem_pk))
+        + server_kem_pk
+    )
+
+
+def build_server_model_message(
+    server_round: int,
+    key_epoch: int,
+    model_hash: bytes,
+) -> bytes:
+    """Domain-separated canonical message for server broadcast model authentication."""
+    if len(model_hash) != 32:
+        raise ValueError("model_hash must be exactly 32 bytes (SHA-256)")
+    return b"AQSRV-MDL|v1|" + struct.pack("!II", server_round, key_epoch) + model_hash
+
 
 class ClassicalECDHManager:
     """Classical X25519 + AES-256-GCM baseline (vulnerable to Shor's algorithm / HNDL)."""

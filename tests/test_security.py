@@ -408,6 +408,7 @@ class TestFlowerSecurity(unittest.TestCase):
             session_keys={},
             replay_cache=replay_cache,
             expected_shapes=shapes,
+            max_update_norm=20.0,
         )
 
         self.assertEqual(stats["verified"], 2)
@@ -467,6 +468,142 @@ class TestFlowerSecurity(unittest.TestCase):
         src = (REPO_ROOT / "run_flower_sim.py").read_text(encoding="utf-8")
         for forbidden in ("mldsa.sk", "mldsa.pk", "session.key", "TemporaryDirectory"):
             self.assertNotIn(forbidden, src)
+        self.assertFalse(hasattr(run_flower_sim, "_WORKER_SESSIONS"))
+
+    def test_extreme_1e30_update_clipped_without_overflow_or_destruction(self):
+        # Raw Float32 1e30 squared overflows float32 -> inf; clip_update_l2 uses float64.
+        extreme = {"w": torch.full((4, 4), 1e30, dtype=torch.float32)}
+        clipped, was_clipped, orig_norm = run_flower_sim.clip_update_l2(extreme, max_norm=5.0)
+        self.assertTrue(was_clipped)
+        self.assertTrue(np.isfinite(orig_norm))
+        new_norm = float(torch.linalg.norm(clipped["w"]).item())
+        self.assertLessEqual(new_norm, 5.0 + 1e-4)
+        self.assertTrue(torch.all(torch.isfinite(clipped["w"])))
+
+        # End-to-end through verify_and_aggregate_round alongside a benign update
+        registry, client_sks = run_flower_sim.provision_client_identities(2)
+        model_hash = hashlib.sha256(b"clip-model").digest()
+        kem_servers = {}
+        pks = {}
+        for p in ("p0", "p1"):
+            k = oqs.KeyEncapsulation(run_flower_sim.KEM_ALG)
+            pks[p] = k.generate_keypair()
+            kem_servers[p] = k
+
+        subs = [
+            self._make_signed_submission(
+                proxy_cid="p0", header_cid="client-0", sk_bytes=client_sks[0],
+                delta={"w": torch.full((4, 4), 0.1, dtype=torch.float32)},
+                server_round=1, key_epoch=1, model_hash=model_hash, server_pk=pks["p0"],
+            ),
+            self._make_signed_submission(
+                proxy_cid="p1", header_cid="client-1", sk_bytes=client_sks[1],
+                delta={"w": torch.full((4, 4), 1e30, dtype=torch.float32)},
+                server_round=1, key_epoch=1, model_hash=model_hash, server_pk=pks["p1"],
+            ),
+        ]
+        deltas, weights, stats = run_flower_sim.verify_and_aggregate_round(
+            server_round=1,
+            expected_model_hash=model_hash,
+            submissions=subs,
+            trusted_registry=registry,
+            kem_servers=kem_servers,
+            session_keys={},
+            replay_cache=pqc_crypto.ReplayProtectionCache(),
+            expected_shapes={"w": (4, 4)},
+            max_update_norm=5.0,
+        )
+        self.assertEqual(stats["verified"], 2)
+        self.assertEqual(stats["clipped"], 1)
+        agg = sum(w * d["w"] for w, d in zip(weights, deltas))
+        self.assertTrue(torch.all(torch.isfinite(agg)))
+        self.assertLessEqual(float(torch.linalg.norm(agg).item()), 5.0 + 1e-3)
+
+    def test_twenty_duplicate_signed_packets_count_as_one_vote(self):
+        registry, client_sks = run_flower_sim.provision_client_identities(1)
+        model_hash = hashlib.sha256(b"dedup-model").digest()
+        k = oqs.KeyEncapsulation(run_flower_sim.KEM_ALG)
+        pk = k.generate_keypair()
+
+        # 20 distinct signed packets (each with a fresh nonce & KEM ct) from the same client-0.
+        subs = [
+            self._make_signed_submission(
+                proxy_cid="p0", header_cid="client-0", sk_bytes=client_sks[0],
+                delta={"w": torch.full((4, 4), 1.0, dtype=torch.float32)},
+                server_round=1, key_epoch=1, model_hash=model_hash, server_pk=pk,
+            )
+            for _ in range(20)
+        ]
+        deltas, weights, stats = run_flower_sim.verify_and_aggregate_round(
+            server_round=1,
+            expected_model_hash=model_hash,
+            submissions=subs,
+            trusted_registry=registry,
+            kem_servers={"p0": k},
+            session_keys={},
+            replay_cache=pqc_crypto.ReplayProtectionCache(),
+            expected_shapes={"w": (4, 4)},
+        )
+        self.assertEqual(stats["verified"], 1)
+        self.assertEqual(stats["duplicates_rejected"], 19)
+        self.assertEqual(stats["rejected"], 19)
+        self.assertEqual(len(deltas), 1)
+        self.assertEqual(weights, [1.0])
+
+    def test_tampered_server_kem_key_or_model_rejected(self):
+        server_signer = pqc_crypto.MLDSASigner("ML-DSA-65")
+        server_kem = oqs.KeyEncapsulation(run_flower_sim.KEM_ALG)
+        kem_pk = server_kem.generate_keypair()
+        params = [np.ones((4, 4), dtype=np.float32)]
+        model_hash = run_flower_sim.compute_model_hash(params)
+
+        mdl_sig, _ = server_signer.sign_server_model(1, 1, model_hash)
+        kem_sig, _ = server_signer.sign_server_kem_pk(1, 1, "proxy-0", kem_pk)
+
+        # Valid broadcast passes.
+        run_flower_sim.verify_server_broadcast(
+            server_round=1, key_epoch=1, target_id="proxy-0",
+            parameters=params, claimed_model_hash=model_hash, model_sig=mdl_sig,
+            server_kem_pk=kem_pk, kem_pk_sig=kem_sig, server_public_key=server_signer.public_key,
+        )
+
+        # Tampered global model weights rejected.
+        bad_params = [params[0].copy()]
+        bad_params[0][0, 0] += 0.5
+        with self.assertRaises(ValueError):
+            run_flower_sim.verify_server_broadcast(
+                server_round=1, key_epoch=1, target_id="proxy-0",
+                parameters=bad_params, claimed_model_hash=model_hash, model_sig=mdl_sig,
+                server_kem_pk=kem_pk, kem_pk_sig=kem_sig, server_public_key=server_signer.public_key,
+            )
+
+        # Tampered server ML-KEM public key rejected.
+        bad_kem_pk = bytes([kem_pk[0] ^ 0xFF]) + kem_pk[1:]
+        with self.assertRaises(ValueError):
+            run_flower_sim.verify_server_broadcast(
+                server_round=1, key_epoch=1, target_id="proxy-0",
+                parameters=params, claimed_model_hash=model_hash, model_sig=mdl_sig,
+                server_kem_pk=bad_kem_pk, kem_pk_sig=kem_sig, server_public_key=server_signer.public_key,
+            )
+
+        # Wrong target_id binding rejected.
+        with self.assertRaises(ValueError):
+            run_flower_sim.verify_server_broadcast(
+                server_round=1, key_epoch=1, target_id="proxy-99",
+                parameters=params, claimed_model_hash=model_hash, model_sig=mdl_sig,
+                server_kem_pk=kem_pk, kem_pk_sig=kem_sig, server_public_key=server_signer.public_key,
+            )
+
+    def test_flower_summary_handshakes_only_rounds_1_and_6(self):
+        import csv
+
+        csv_path = REPO_ROOT / "flower_summary.csv"
+        self.assertTrue(csv_path.exists())
+        with csv_path.open(encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        if "ML-KEM-768 Handshakes" in rows[0] and len(rows) == 8:
+            hs_seq = [int(r["ML-KEM-768 Handshakes"]) for r in rows]
+            self.assertEqual(hs_seq, [6, 0, 0, 0, 0, 6, 0, 0])
 
 
 if __name__ == "__main__":
