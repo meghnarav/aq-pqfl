@@ -26,9 +26,9 @@ COMPONENT_KEYS = (
 ACCOUNTING_CSV_COLUMNS = [
     "Uplink Payload (KB)",
     "Downlink Model (KB)",
-    "KEM Handshake (KB)",
-    "DSA Signature (KB)",
-    "AEAD Framing (KB)",
+    "Key Exchange (KB)",
+    "Signatures (KB)",
+    "Header + AEAD (KB)",
     "Total Wire Data (KB)",
 ]
 

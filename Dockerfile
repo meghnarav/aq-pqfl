@@ -1,5 +1,8 @@
 # Multi-stage build for AQ-PQFL with native liboqs (FIPS 203 ML-KEM & FIPS 204 ML-DSA)
-FROM python:3.11-slim AS liboqs-builder
+# Pinned by digest so rebuilds use the same base; update the tag and digest together.
+ARG PYTHON_IMAGE=python:3.11.18-slim-trixie@sha256:460ebf263e489b10d56154d7e3f4380623a3dbbb28c1c71d49a0a9766864801d
+
+FROM ${PYTHON_IMAGE} AS liboqs-builder
 
 ARG LIBOQS_VERSION=0.17.0
 
@@ -23,7 +26,7 @@ RUN git clone --depth 1 --branch "${LIBOQS_VERSION}" \
     && rm -rf /tmp/liboqs
 
 
-FROM python:3.11-slim
+FROM ${PYTHON_IMAGE}
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

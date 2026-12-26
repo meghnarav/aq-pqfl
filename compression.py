@@ -1,6 +1,6 @@
 """
 Model Gradient Compression (Sorted-Delta Top-K Sparsification + INT8 Quantization)
-and Constrained IoT Network MTU / Radio Energy Profiler.
+and a constrained-radio frame count.
 
 Uses a strict, versioned binary format (`struct` + raw little-endian NumPy bytes
 and unsigned LEB128 delta-encoded sorted indices, with optional `zlib` compression
@@ -30,6 +30,8 @@ MAX_LAYERS = 256
 MAX_NAME_LEN = 256
 MAX_NDIM = 8
 MAX_ELEMENTS_PER_LAYER = 2_000_000
+
+FRAME_PAYLOAD_BYTES = 127 - 25  # 802.15.4 frame minus link-layer overhead
 
 
 def _encode_varint_deltas(sorted_idx: np.ndarray) -> bytes:
@@ -116,7 +118,7 @@ def _encode_layers_binary(
         arr = tensor.detach().cpu().numpy().astype(np.float32, copy=False)
         if not np.all(np.isfinite(arr)):
             raise ValueError(f"Layer '{name}' contains non-finite values (NaN/Inf)")
-        if arr.ndim < 1 or arr.ndim > MAX_NDIM:
+        if arr.ndim > MAX_NDIM:
             raise ValueError(f"Layer '{name}' has unsupported ndim={arr.ndim}")
 
         flat = arr.reshape(-1)
@@ -220,15 +222,13 @@ def _safe_decompress(
             raise ValueError(
                 f"Decompressed payload exceeds hard limit {max_decompressed_bytes} bytes"
             )
-        tail = decomp.flush(max_decompressed_bytes + 1 - len(raw))
-        raw += tail
-        if len(raw) > max_decompressed_bytes or not decomp.eof:
-            raise ValueError(
-                f"Decompressed payload invalid or exceeds {max_decompressed_bytes} bytes"
-            )
+        if not decomp.eof:
+            raise ValueError("Truncated compressed stream")
     except zlib.error as exc:
         raise ValueError(f"Invalid compressed gradient stream: {exc}") from exc
 
+    if decomp.unused_data:
+        raise ValueError(f"Trailing bytes after compressed stream ({len(decomp.unused_data)} bytes)")
     if len(raw) < 7 or raw[:4] != MAGIC_COMPRESSED:
         raise ValueError("Invalid payload magic (expected AQFL binary format)")
     return raw, MAGIC_COMPRESSED
@@ -237,14 +237,17 @@ def _safe_decompress(
 def decompress_gradients(
     blob: bytes,
     *,
+    expected_shapes: dict[str, tuple[int, ...]],
     max_compressed_bytes: int = MAX_COMPRESSED_BYTES,
     max_decompressed_bytes: int = MAX_DECOMPRESSED_BYTES,
-    expected_shapes: dict[str, tuple[int, ...]] | None = None,
 ) -> dict:
     """
     Safely reconstructs float32 state_dict delta tensors from the strict binary
     payload (zlib-compressed `AQFL` or raw `AQFR`). Raises ValueError on any
     crafted, pickle, oversized, non-finite, out-of-bounds, duplicate, or malformed input.
+
+    `expected_shapes` is required: a tiny sparse payload can declare huge layers, so
+    each shape is checked against the model before its tensor is allocated.
     """
     raw, expected_magic = _safe_decompress(blob, max_compressed_bytes, max_decompressed_bytes)
 
@@ -278,7 +281,7 @@ def decompress_gradients(
         flags, ndim = struct.unpack("!BB", meta_b)
         if flags & ~known_flags:
             raise ValueError(f"Unknown layer flags for '{name}': {flags:#x}")
-        if ndim < 1 or ndim > MAX_NDIM:
+        if ndim > MAX_NDIM:
             raise ValueError(f"Invalid ndim={ndim} for layer '{name}'")
 
         shape_b, offset = _read_exact(raw, offset, 4 * ndim, "layer shape")
@@ -291,13 +294,12 @@ def decompress_gradients(
             if numel > MAX_ELEMENTS_PER_LAYER:
                 raise ValueError(f"Layer '{name}' exceeds max element limit ({numel})")
 
-        if expected_shapes is not None:
-            if name not in expected_shapes:
-                raise ValueError(f"Unexpected layer '{name}' not in model schema")
-            if tuple(expected_shapes[name]) != shape:
-                raise ValueError(
-                    f"Shape mismatch for '{name}': got {shape}, expected {expected_shapes[name]}"
-                )
+        if name not in expected_shapes:
+            raise ValueError(f"Unexpected layer '{name}' not in model schema")
+        if tuple(expected_shapes[name]) != shape:
+            raise ValueError(
+                f"Shape mismatch for '{name}': got {shape}, expected {expected_shapes[name]}"
+            )
 
         scale_nnz_b, offset = _read_exact(raw, offset, 8, "scale/nnz")
         scale, nnz = struct.unpack("!fI", scale_nnz_b)
@@ -354,37 +356,16 @@ def decompress_gradients(
     if offset != len(raw):
         raise ValueError(f"Trailing unexpected bytes in payload ({len(raw) - offset} bytes)")
 
-    if expected_shapes is not None and set(reconstructed.keys()) != set(expected_shapes.keys()):
+    if set(reconstructed.keys()) != set(expected_shapes.keys()):
         missing = sorted(set(expected_shapes.keys()) - set(reconstructed.keys()))
         raise ValueError(f"Payload missing expected layers: {missing}")
 
     return reconstructed
 
 
-def profile_iot_radio(
-    total_wire_bytes: int,
-    mtu_bytes: int = 127,
-    header_overhead: int = 25,
-    bitrate_kbps: float = 250.0,
-    tx_power_mw: float = 57.4,
-    packet_loss_rate: float = 0.03,
-) -> dict:
+def count_radio_frames(num_bytes: int) -> int:
     """
-    Models application-layer fragmentation (default 102B payload = 127B - 25B header)
-    and simplified radio transmission energy (CC2420 / nRF52840-class 250 kbps transceiver).
+    IEEE 802.15.4 frames needed for `num_bytes`, assuming 102 usable bytes per 127-byte
+    frame. A lower bound: CoAP, UDP, IPv6, and 6LoWPAN headers would add more.
     """
-    usable_payload_per_frame = max(1, mtu_bytes - header_overhead)
-    base_fragments = math.ceil(total_wire_bytes / usable_payload_per_frame)
-
-    expected_fragments = base_fragments / max(0.1, (1.0 - packet_loss_rate))
-    total_air_bytes = expected_fragments * mtu_bytes
-
-    tx_time_sec = (total_air_bytes * 8.0) / (bitrate_kbps * 1000.0)
-    energy_mj = tx_power_mw * tx_time_sec
-
-    return {
-        "mtu_fragments": base_fragments,
-        "expected_frames_with_loss": round(expected_fragments, 2),
-        "air_latency_ms": round(tx_time_sec * 1000.0, 2),
-        "radio_energy_mj": round(energy_mj, 3),
-    }
+    return math.ceil(num_bytes / FRAME_PAYLOAD_BYTES)

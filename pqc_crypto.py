@@ -1,27 +1,25 @@
 """
 Post-Quantum & Classical Cryptographic Layer for AQ-PQFL.
 Implements:
-1. NIST FIPS 203 (ML-KEM-512 / ML-KEM-768) via liboqs with HKDF-SHA256 key derivation.
+1. NIST FIPS 203 (ML-KEM-768) key exchange via liboqs with HKDF-SHA256 key derivation.
 2. Explicit authenticated packet header (`version`, `client_id`, `round`, `model_hash`,
    `key_epoch`, `kem_ciphertext_hash`) bound as AEAD AAD and covered by ML-DSA-65 signatures
    over `header || nonce || ciphertext`.
 3. Replay protection cache tracking `(client_id, round, key_epoch, nonce)`.
-4. Ephemeral session caching with AES-256-GCM or ChaCha20-Poly1305 framing.
-5. NIST FIPS 204 (ML-DSA-65) via liboqs for post-quantum client update authentication.
-6. Classical ECDH (X25519) baseline for head-to-head byte/latency comparison.
+4. NIST FIPS 204 (ML-DSA-65) signatures via liboqs for updates and server broadcasts.
+5. Classical X25519 and Ed25519 behind the same interfaces, as the comparison baseline.
+
+The protocol itself, including session handling and encryption, is in `fl_protocol.py`.
 """
 
 from dataclasses import dataclass
 import hashlib
-import os
 import struct
 import time
 
 import oqs
-from cryptography.exceptions import InvalidTag
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import x25519
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 
@@ -52,14 +50,6 @@ def derive_session_key(
         info=info,
     )
     return hkdf.derive(shared_secret)
-
-
-def _make_aead(cipher_alg: str, key: bytes):
-    if cipher_alg == "AES-256-GCM":
-        return AESGCM(key)
-    if cipher_alg == "ChaCha20-Poly1305":
-        return ChaCha20Poly1305(key)
-    raise ValueError(f"Unsupported AEAD cipher: {cipher_alg}")
 
 
 @dataclass(frozen=True)
@@ -158,201 +148,69 @@ class ReplayProtectionCache:
     def record(self, header: PacketHeader, nonce: bytes) -> None:
         self._seen.add(self._key(header, nonce))
 
-    def check_and_mark(self, header: PacketHeader, nonce: bytes) -> None:
-        k = self._key(header, nonce)
-        if k in self._seen:
-            raise ValueError(
-                f"Replay detected for client={header.client_id}, round={header.round}, epoch={header.key_epoch}"
-            )
-        self._seen.add(k)
-
     def __len__(self) -> int:
         return len(self._seen)
 
 
-class PQCSessionManager:
-    def __init__(
-        self,
-        kem_alg: str = "ML-KEM-768",
-        rotation_interval: int | None = 5,
-        cipher_alg: str = "AES-256-GCM",
-        client_id: str = "client-0",
-    ):
-        """
-        Args:
-            kem_alg: liboqs KEM algorithm name (e.g. "ML-KEM-768").
-            rotation_interval: Rekey every K rounds, or None for a static session key
-                (established once on the first message and reused thereafter).
-            cipher_alg: AEAD cipher ("AES-256-GCM" or "ChaCha20-Poly1305").
-            client_id: Default client identifier bound into authenticated packet headers.
-        """
-        if rotation_interval is not None and rotation_interval < 1:
-            raise ValueError(f"rotation_interval must be >= 1 or None, got {rotation_interval}")
-        _make_aead(cipher_alg, b"\x00" * 32)
+class KEMServer:
+    """
+    Server end of one key exchange. X25519 is wrapped as a KEM, where the "ciphertext"
+    is the client's ephemeral public key, so both suites share one protocol.
+    """
+
+    def __init__(self, kem_alg: str = "ML-KEM-768"):
         self.kem_alg = kem_alg
-        self.rotation_interval = rotation_interval
-        self.cipher_alg = cipher_alg
-        self.client_id = client_id
-        self.session_key: bytes | None = None
-        self.key_epoch = 0
-        self.kem_ct_hash = ZERO_HASH
-        self.round_counter = 0
-        self.message_seq = 0
-        self._replay_cache = ReplayProtectionCache()
+        if kem_alg == "X25519":
+            self._private = x25519.X25519PrivateKey.generate()
+            self.public_key = self._private.public_key().public_bytes_raw()
+        else:
+            self._kem = oqs.KeyEncapsulation(kem_alg)
+            self.public_key = self._kem.generate_keypair()
 
-    def establish_session(self):
-        """Performs full ML-KEM handshake and derives session key via HKDF-SHA256."""
-        t0 = time.perf_counter()
-        server_kem = oqs.KeyEncapsulation(self.kem_alg)
-        client_kem = oqs.KeyEncapsulation(self.kem_alg)
-
-        public_key = server_kem.generate_keypair()
-        ciphertext, client_secret = client_kem.encap_secret(public_key)
-        server_secret = server_kem.decap_secret(ciphertext)
-
-        if client_secret != server_secret:
-            raise ValueError("ML-KEM shared secret mismatch!")
-
-        self.key_epoch += 1
-        self.kem_ct_hash = hashlib.sha256(ciphertext).digest()
-        self.session_key = derive_session_key(
-            client_secret,
-            kem_alg=self.kem_alg,
-            protocol_version=PROTOCOL_VERSION,
-            key_epoch=self.key_epoch,
-        )
-        self.round_counter = 0
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-
-        handshake_bytes = len(public_key) + len(ciphertext)
-        return {
-            "handshake_bytes": handshake_bytes,
-            "public_key_bytes": len(public_key),
-            "ciphertext_bytes": len(ciphertext),
-            "kem_ciphertext_hash": self.kem_ct_hash,
-            "key_epoch": self.key_epoch,
-            "handshake_ms": elapsed_ms,
-        }
-
-    def encrypt_payload(
-        self,
-        payload: bytes,
-        force_rekey: bool = False,
-        *,
-        client_id: str | None = None,
-        round_num: int | None = None,
-        model_hash: bytes | None = None,
-    ):
-        """
-        Encrypts payload with AEAD using the HKDF-derived session key and binds
-        `PacketHeader` as AAD. Returns `packet_bytes = header || nonce || ciphertext`.
-        """
-        handshake_overhead = 0
-        handshake_ms = 0.0
-        did_rekey = False
-
-        should_rotate = (
-            self.rotation_interval is not None
-            and (self.round_counter % self.rotation_interval == 0)
-        )
-        if self.session_key is None or force_rekey or should_rotate:
-            hs = self.establish_session()
-            handshake_overhead = hs["handshake_bytes"]
-            handshake_ms = hs["handshake_ms"]
-            did_rekey = True
-
-        self.message_seq += 1
-        header = PacketHeader(
-            version=PROTOCOL_VERSION,
-            client_id=client_id if client_id is not None else self.client_id,
-            round=self.message_seq if round_num is None else round_num,
-            model_hash=ZERO_HASH if model_hash is None else model_hash,
-            key_epoch=self.key_epoch,
-            kem_ciphertext_hash=self.kem_ct_hash,
-        )
-        header_bytes = header.to_bytes()
-
-        t0 = time.perf_counter()
-        nonce = os.urandom(NONCE_BYTES)
-        aead = _make_aead(self.cipher_alg, self.session_key)
-        ciphertext = aead.encrypt(nonce, payload, header_bytes)
-        encrypted_blob = header_bytes + nonce + ciphertext
-        enc_ms = (time.perf_counter() - t0) * 1000.0
-        framing_bytes = len(encrypted_blob) - len(payload)  # header + 12B nonce + 16B tag
-
-        self.round_counter += 1
-        return {
-            "packet_bytes": encrypted_blob,
-            "header": header,
-            "header_bytes": header_bytes,
-            "nonce": nonce,
-            "ciphertext": ciphertext,
-            "key_epoch": self.key_epoch,
-            "kem_ciphertext_hash": self.kem_ct_hash,
-            "total_wire_bytes": len(encrypted_blob) + handshake_overhead,
-            "handshake_bytes": handshake_overhead,
-            "framing_bytes": framing_bytes,
-            "payload_bytes": len(encrypted_blob),
-            "did_rekey": did_rekey,
-            "handshake_ms": handshake_ms,
-            "crypto_ms": handshake_ms + enc_ms,
-        }
-
-    def decrypt_payload(
-        self,
-        encrypted_blob: bytes,
-        *,
-        expected_client_id: str | None = None,
-        expected_round: int | None = None,
-        expected_model_hash: bytes | None = None,
-        expected_key_epoch: int | None = None,
-        expected_kem_ct_hash: bytes | None = None,
-        replay_cache: ReplayProtectionCache | None = None,
-    ) -> bytes:
-        """
-        Verifies header bindings, rejects replays, and decrypts `header || nonce || ciphertext`
-        using `header` as AEAD AAD. Raises ValueError on replay, tampering, or header mismatch.
-        """
-        if self.session_key is None:
-            raise ValueError("No active session key established")
-
-        header, header_bytes, nonce, ciphertext = split_packet(encrypted_blob)
-
-        if expected_client_id is not None and header.client_id != expected_client_id:
-            raise ValueError(f"Header client_id mismatch: {header.client_id} != {expected_client_id}")
-        if expected_round is not None and header.round != expected_round:
-            raise ValueError(f"Header round mismatch: {header.round} != {expected_round}")
-        if expected_model_hash is not None and header.model_hash != expected_model_hash:
-            raise ValueError("Header model_hash mismatch")
-        if expected_key_epoch is not None and header.key_epoch != expected_key_epoch:
-            raise ValueError(f"Header key_epoch mismatch: {header.key_epoch} != {expected_key_epoch}")
-        if expected_kem_ct_hash is not None and header.kem_ciphertext_hash != expected_kem_ct_hash:
-            raise ValueError("Header kem_ciphertext_hash mismatch")
-
-        cache = replay_cache if replay_cache is not None else self._replay_cache
-        if cache.has_seen(header, nonce):
-            raise ValueError(
-                f"Replay detected for client={header.client_id}, round={header.round}, epoch={header.key_epoch}"
-            )
-
-        aead = _make_aead(self.cipher_alg, self.session_key)
-        try:
-            plaintext = aead.decrypt(nonce, ciphertext, header_bytes)
-        except InvalidTag as exc:
-            raise ValueError("AEAD authentication failed (header, nonce, or ciphertext tampered)") from exc
-
-        # Record only after authentication succeeds so invalid packets cannot poison the cache.
-        cache.record(header, nonce)
-        return plaintext
+    def decapsulate(self, ciphertext: bytes) -> bytes:
+        if self.kem_alg != "X25519":
+            return self._kem.decap_secret(ciphertext)
+        shared = self._private.exchange(x25519.X25519PublicKey.from_public_bytes(ciphertext))
+        return _bind_x25519(shared, ciphertext, self.public_key)
 
 
-class MLDSASigner:
-    """NIST FIPS 204 (ML-DSA-65) post-quantum signature wrapper using liboqs."""
+def kem_encapsulate(kem_alg: str, public_key: bytes) -> tuple[bytes, bytes]:
+    """Client end of one key exchange. Returns (ciphertext, shared_secret)."""
+    if kem_alg != "X25519":
+        return oqs.KeyEncapsulation(kem_alg).encap_secret(public_key)
+    private = x25519.X25519PrivateKey.generate()
+    ciphertext = private.public_key().public_bytes_raw()
+    shared = private.exchange(x25519.X25519PublicKey.from_public_bytes(public_key))
+    return ciphertext, _bind_x25519(shared, ciphertext, public_key)
 
-    def __init__(self, sig_alg: str = "ML-DSA-65"):
+
+def _bind_x25519(shared: bytes, client_public: bytes, server_public: bytes) -> bytes:
+    """Raw X25519 output does not commit to the public keys, so hash them in (as in DHKEM)."""
+    return hashlib.sha256(b"AQPQFL-X25519|v1|" + shared + client_public + server_public).digest()
+
+
+class Signer:
+    """`ML-DSA-65` (NIST FIPS 204, via liboqs) or classical `Ed25519` signatures."""
+
+    def __init__(self, sig_alg: str = "ML-DSA-65", secret_key: bytes | None = None):
+        """Generates a key pair, or signs with an existing `secret_key` (`public_key` is then None)."""
         self.sig_alg = sig_alg
-        self._signer = oqs.Signature(self.sig_alg)
-        self.public_key = self._signer.generate_keypair()
+        self.public_key: bytes | None = None
+        if sig_alg == "Ed25519":
+            if secret_key is None:
+                self._signer = ed25519.Ed25519PrivateKey.generate()
+                self.public_key = self._signer.public_key().public_bytes_raw()
+            else:
+                self._signer = ed25519.Ed25519PrivateKey.from_private_bytes(secret_key)
+        else:
+            self._signer = oqs.Signature(sig_alg, secret_key=secret_key)
+            if secret_key is None:
+                self.public_key = self._signer.generate_keypair()
+
+    def export_secret_key(self) -> bytes:
+        if self.sig_alg == "Ed25519":
+            return self._signer.private_bytes_raw()
+        return self._signer.export_secret_key()
 
     def sign(self, message: bytes) -> tuple[bytes, float]:
         """Returns (signature_bytes, sign_latency_ms)."""
@@ -374,9 +232,12 @@ class MLDSASigner:
     ) -> tuple[bool, float]:
         """Returns (is_valid, verify_latency_ms)."""
         t0 = time.perf_counter()
-        verifier = oqs.Signature(sig_alg)
         try:
-            valid = bool(verifier.verify(message, signature, public_key))
+            if sig_alg == "Ed25519":
+                ed25519.Ed25519PublicKey.from_public_bytes(public_key).verify(signature, message)
+                valid = True
+            else:
+                valid = bool(oqs.Signature(sig_alg).verify(message, signature, public_key))
         except Exception:
             valid = False
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -392,7 +253,7 @@ class MLDSASigner:
         sig_alg: str = "ML-DSA-65",
     ) -> tuple[bool, float]:
         """Verifies canonical `header || nonce || ciphertext`."""
-        return MLDSASigner.verify(header_bytes + nonce + ciphertext, signature, public_key, sig_alg)
+        return Signer.verify(header_bytes + nonce + ciphertext, signature, public_key, sig_alg)
 
     def sign_server_kem_pk(
         self,
@@ -403,7 +264,7 @@ class MLDSASigner:
         *,
         run_id: bytes,
     ) -> tuple[bytes, float]:
-        """Signs a server ML-KEM-768 public key bound to run, round, epoch, and target client."""
+        """Signs a server key-exchange public key bound to run, round, epoch, and target client."""
         msg = build_server_kem_message(server_round, key_epoch, target_id, server_kem_pk, run_id=run_id)
         return self.sign(msg)
 
@@ -419,9 +280,9 @@ class MLDSASigner:
         *,
         run_id: bytes,
     ) -> tuple[bool, float]:
-        """Verifies a server-signed ML-KEM-768 public key."""
+        """Verifies a server-signed key-exchange public key."""
         msg = build_server_kem_message(server_round, key_epoch, target_id, server_kem_pk, run_id=run_id)
-        return MLDSASigner.verify(msg, signature, server_public_key, sig_alg)
+        return Signer.verify(msg, signature, server_public_key, sig_alg)
 
     def sign_server_model(
         self,
@@ -448,7 +309,7 @@ class MLDSASigner:
     ) -> tuple[bool, float]:
         """Verifies a server-signed global model hash."""
         msg = build_server_model_message(server_round, key_epoch, model_hash, run_id=run_id)
-        return MLDSASigner.verify(msg, signature, server_public_key, sig_alg)
+        return Signer.verify(msg, signature, server_public_key, sig_alg)
 
 
 def _check_run_id(run_id: bytes) -> bytes:
@@ -488,42 +349,3 @@ def build_server_model_message(
     if len(model_hash) != 32:
         raise ValueError("model_hash must be exactly 32 bytes (SHA-256)")
     return b"AQSRV-MDL|v2|" + _check_run_id(run_id) + struct.pack("!II", server_round, key_epoch) + model_hash
-
-
-class ClassicalECDHManager:
-    """Classical X25519 + AES-256-GCM baseline (vulnerable to Shor's algorithm / HNDL)."""
-
-    def __init__(self):
-        self.session_key = None
-
-    def encrypt_payload(self, payload: bytes):
-        t0 = time.perf_counter()
-        server_priv = x25519.X25519PrivateKey.generate()
-        client_priv = x25519.X25519PrivateKey.generate()
-
-        server_pub = server_priv.public_key().public_bytes(
-            serialization.Encoding.Raw, serialization.PublicFormat.Raw
-        )
-        client_pub = client_priv.public_key().public_bytes(
-            serialization.Encoding.Raw, serialization.PublicFormat.Raw
-        )
-
-        shared = client_priv.exchange(server_priv.public_key())
-        key = HKDF(
-            algorithm=hashes.SHA256(), length=32, salt=None, info=b"ecdh-fl"
-        ).derive(shared)
-        self.session_key = key
-
-        nonce = os.urandom(NONCE_BYTES)
-        encrypted_blob = nonce + AESGCM(key).encrypt(nonce, payload, None)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-
-        handshake_bytes = len(server_pub) + len(client_pub)  # 64 bytes total
-        return {
-            "packet_bytes": encrypted_blob,
-            "total_wire_bytes": len(encrypted_blob) + handshake_bytes,
-            "handshake_bytes": handshake_bytes,
-            "framing_bytes": len(encrypted_blob) - len(payload),
-            "payload_bytes": len(encrypted_blob),
-            "crypto_ms": elapsed_ms,
-        }
