@@ -28,6 +28,8 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 HEADER_MAGIC = b"AQP1"
 PROTOCOL_VERSION = 1
 NONCE_BYTES = 12
+TAG_BYTES = 16
+RUN_ID_BYTES = 16
 ZERO_HASH = b"\x00" * 32
 MAX_CLIENT_ID_BYTES = 64
 
@@ -398,9 +400,11 @@ class MLDSASigner:
         key_epoch: int,
         target_id: str,
         server_kem_pk: bytes,
+        *,
+        run_id: bytes,
     ) -> tuple[bytes, float]:
-        """Signs a server ML-KEM-768 public key bound to round, epoch, and target client."""
-        msg = build_server_kem_message(server_round, key_epoch, target_id, server_kem_pk)
+        """Signs a server ML-KEM-768 public key bound to run, round, epoch, and target client."""
+        msg = build_server_kem_message(server_round, key_epoch, target_id, server_kem_pk, run_id=run_id)
         return self.sign(msg)
 
     @staticmethod
@@ -412,9 +416,11 @@ class MLDSASigner:
         signature: bytes,
         server_public_key: bytes,
         sig_alg: str = "ML-DSA-65",
+        *,
+        run_id: bytes,
     ) -> tuple[bool, float]:
         """Verifies a server-signed ML-KEM-768 public key."""
-        msg = build_server_kem_message(server_round, key_epoch, target_id, server_kem_pk)
+        msg = build_server_kem_message(server_round, key_epoch, target_id, server_kem_pk, run_id=run_id)
         return MLDSASigner.verify(msg, signature, server_public_key, sig_alg)
 
     def sign_server_model(
@@ -422,9 +428,11 @@ class MLDSASigner:
         server_round: int,
         key_epoch: int,
         model_hash: bytes,
+        *,
+        run_id: bytes,
     ) -> tuple[bytes, float]:
-        """Signs a broadcast global model SHA-256 hash bound to round and key epoch."""
-        msg = build_server_model_message(server_round, key_epoch, model_hash)
+        """Signs a broadcast global model SHA-256 hash bound to run, round, and key epoch."""
+        msg = build_server_model_message(server_round, key_epoch, model_hash, run_id=run_id)
         return self.sign(msg)
 
     @staticmethod
@@ -435,10 +443,18 @@ class MLDSASigner:
         signature: bytes,
         server_public_key: bytes,
         sig_alg: str = "ML-DSA-65",
+        *,
+        run_id: bytes,
     ) -> tuple[bool, float]:
         """Verifies a server-signed global model hash."""
-        msg = build_server_model_message(server_round, key_epoch, model_hash)
+        msg = build_server_model_message(server_round, key_epoch, model_hash, run_id=run_id)
         return MLDSASigner.verify(msg, signature, server_public_key, sig_alg)
+
+
+def _check_run_id(run_id: bytes) -> bytes:
+    if len(run_id) != RUN_ID_BYTES:
+        raise ValueError(f"run_id must be exactly {RUN_ID_BYTES} bytes")
+    return run_id
 
 
 def build_server_kem_message(
@@ -446,11 +462,14 @@ def build_server_kem_message(
     key_epoch: int,
     target_id: str,
     server_kem_pk: bytes,
+    *,
+    run_id: bytes,
 ) -> bytes:
     """Domain-separated canonical message for server ML-KEM public key authentication."""
     tid_b = target_id.encode("utf-8")
     return (
-        b"AQSRV-KEM|v1|"
+        b"AQSRV-KEM|v2|"
+        + _check_run_id(run_id)
         + struct.pack("!IIH", server_round, key_epoch, len(tid_b))
         + tid_b
         + struct.pack("!H", len(server_kem_pk))
@@ -462,11 +481,13 @@ def build_server_model_message(
     server_round: int,
     key_epoch: int,
     model_hash: bytes,
+    *,
+    run_id: bytes,
 ) -> bytes:
     """Domain-separated canonical message for server broadcast model authentication."""
     if len(model_hash) != 32:
         raise ValueError("model_hash must be exactly 32 bytes (SHA-256)")
-    return b"AQSRV-MDL|v1|" + struct.pack("!II", server_round, key_epoch) + model_hash
+    return b"AQSRV-MDL|v2|" + _check_run_id(run_id) + struct.pack("!II", server_round, key_epoch) + model_hash
 
 
 class ClassicalECDHManager:
