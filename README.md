@@ -139,7 +139,7 @@ The ledger totals 10,130.74 KB and Flower's own protobuf messages 10,146.93 KB, 
 - `model_and_data.py`: models, datasets, and the non-IID split.
 - `plotting.py`: shared chart helpers.
 - `run_benchmark.py`, `run_ablation.py`, `run_rotation_sweep.py`, `run_attack_eval.py`, `run_transport_eval.py`, `run_flower_sim.py`: the experiments in sections 1 to 6.
-- `tests/test_security.py`: unit tests. `tests/test_flower_live.py`: live Flower runs, slower.
+- `tests/test_security.py`: unit tests. `tests/test_flower_live.py`: live Flower runs, slower. [CI](.github/workflows/tests.yml) runs both in the Docker image on every pull request.
 
 ## Quickstart
 
@@ -161,7 +161,7 @@ Accuracy and byte counts are reproducible for a given seed on the same machine. 
 
 ## Running with Docker / OrbStack
 
-The [Dockerfile](Dockerfile) uses a multi-stage `python:3.11-slim` build that compiles `liboqs 0.17.0` from source and installs [requirements.txt](requirements.txt). [docker-compose.yml](docker-compose.yml) runs the suite cleanly and includes an optional `eclipse-mosquitto:2` broker profile for MQTT QoS 1 transport benchmarking over a real container bridge network.
+The [Dockerfile](Dockerfile) uses a multi-stage build on a Python 3.11 base image pinned by digest. It compiles `liboqs 0.17.0` from source and installs [requirements.txt](requirements.txt). [docker-compose.yml](docker-compose.yml) runs the suite cleanly and includes an optional `eclipse-mosquitto:2` broker profile for MQTT QoS 1 transport benchmarking over a real container bridge network.
 
 ```bash
 # Build image and run the unit tests
@@ -174,6 +174,7 @@ docker compose run --rm aq-pqfl python run_rotation_sweep.py
 docker compose run --rm aq-pqfl python run_attack_eval.py --mode both
 
 # Run MQTT QoS 1 transport benchmark against an Eclipse Mosquitto container
+# (writes transport_mqtt_summary.csv and transport_mqtt_results.png)
 docker compose --profile mqtt up --abort-on-container-exit --exit-code-from mqtt-eval
 docker compose --profile mqtt down
 ```

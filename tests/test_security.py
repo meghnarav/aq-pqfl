@@ -6,6 +6,7 @@ Security and protocol regression tests:
   3. The round protocol shared by Flower and the benchmarks (`fl_protocol.py`): trusted
      public-key registry, key epochs, dropout recovery, INT8 downlink, and byte accounting.
   4. Reproducible in-process training runs (`fl_simulation.py`).
+  5. Transport results are kept per transport (`run_transport_eval.py`).
 """
 
 import ast
@@ -14,10 +15,14 @@ import hashlib
 import os
 import pickle
 import struct
+import sys
+import tempfile
 import tracemalloc
 import unittest
 import zlib
+from contextlib import chdir
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import oqs
@@ -30,6 +35,7 @@ import fl_protocol
 import fl_simulation
 import pqc_crypto
 import run_flower_sim
+import run_transport_eval
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -866,6 +872,30 @@ class TestRealByteAccounting(unittest.TestCase):
     def test_dropped_client_downlink_is_still_counted(self):
         full = _Federation().round(1)[2]["ledger"].downlink_model_bytes
         self.assertEqual(_Federation().round(1, drop={0})[2]["ledger"].downlink_model_bytes, full)
+
+
+class TestTransportOutputs(unittest.TestCase):
+    def test_mqtt_run_does_not_overwrite_coap_results(self):
+        row = {
+            "transport": "MQTT", "updates": 1, "verified": 1, "sent_uplink_kb": 1.0, "total_fragments": 1,
+            "avg_fragments": 1.0, "max_message_bytes": None, "mean_latency_ms": 1.0, "p95_latency_ms": 1.0,
+            "throughput_kb_s": 1.0,
+        }
+        coap_files = [Path("transport_summary.csv"), Path("transport_results.png")]
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            chdir(tmp),
+            mock.patch.object(sys, "argv", ["run_transport_eval.py"]),
+            mock.patch.object(run_transport_eval, "is_mosquitto_running", return_value=True),
+            mock.patch.object(run_transport_eval, "client_messages", return_value=[b"x"]),
+            mock.patch.object(run_transport_eval, "run_mqtt_benchmark", return_value=row),
+        ):
+            for path in coap_files:
+                path.write_text("coap")
+            run_transport_eval.main()
+            self.assertEqual([p.read_text(errors="replace") for p in coap_files], ["coap", "coap"])
+            self.assertTrue(Path("transport_mqtt_summary.csv").is_file())
+            self.assertTrue(Path("transport_mqtt_results.png").is_file())
 
 
 if __name__ == "__main__":

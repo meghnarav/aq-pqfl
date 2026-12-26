@@ -10,7 +10,8 @@ and local processing only. With CoAP headers a datagram is larger than its 102-b
 (see `Max CoAP Message (B)`); with IPv6 and UDP headers as well it no longer fits a single
 127-byte 802.15.4 frame unless 6LoWPAN compresses or fragments it.
 
-Outputs: transport_summary.csv, transport_results.png
+Outputs: transport_summary.csv and transport_results.png over CoAP, or
+transport_mqtt_summary.csv and transport_mqtt_results.png over MQTT.
 """
 
 import argparse
@@ -174,7 +175,7 @@ def client_messages(cfg: FederationConfig) -> list[bytes]:
     return captured
 
 
-def plot_transport_results(rows: list[dict], title: str) -> None:
+def plot_transport_results(rows: list[dict], title: str, path: str) -> None:
     fig, axes = plt.subplots(1, 2, figsize=(12, 4.8))
     labels = [r["architecture"].replace(", ", "\n") for r in rows]
     colors = ["#64748b", "#94a3b8", "#0d9488"]
@@ -188,7 +189,7 @@ def plot_transport_results(rows: list[dict], title: str) -> None:
         ax.margins(y=0.15)
         ax.grid(True, axis="y", alpha=0.3)
     fig.suptitle(title)
-    save(fig, "transport_results.png")
+    save(fig, path)
 
 
 def run_mqtt_benchmark(
@@ -341,7 +342,10 @@ def main():
             row = asyncio.run(run_coap_benchmark(updates))
         rows.append({**row, "architecture": name})
 
-    with open("transport_summary.csv", "w", newline="") as f:
+    # Separate files, so an MQTT run never replaces the published CoAP results.
+    prefix = "transport_mqtt" if mosquitto_up else "transport"
+    csv_path, png_path = f"{prefix}_summary.csv", f"{prefix}_results.png"
+    with open(csv_path, "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow([
             "Configuration", "Transport", "Updates Verified", "Sent Uplink (KB)", "Total 102B Chunks",
@@ -359,8 +363,8 @@ def main():
             f"{r['total_fragments']:>5d} chunks | {r['mean_latency_ms']:.2f} ms"
         )
 
-    plot_transport_results(rows, f"{rows[0]['transport']}: {args.dataset.upper()}, {args.clients} round-1 updates")
-    print("Saved transport_summary.csv and transport_results.png")
+    plot_transport_results(rows, f"{rows[0]['transport']}: {args.dataset.upper()}, {args.clients} round-1 updates", png_path)
+    print(f"Saved {csv_path} and {png_path}")
 
 
 if __name__ == "__main__":
