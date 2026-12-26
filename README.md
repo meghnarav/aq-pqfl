@@ -1,134 +1,145 @@
 # AQ-PQFL: Post-Quantum Federated Learning Byte-Budget Measurement Study
 
-**AQ-PQFL** is an experimental **byte-budget measurement study** of post-quantum cryptography in federated learning (FL). It pairs **NIST FIPS 203 (`ML-KEM-768`)** key encapsulation with HKDF-SHA256, **NIST FIPS 204 (`ML-DSA-65`)** update signatures over authenticated `header || nonce || ciphertext` envelopes (bound as AEAD AAD with replay protection), and **sorted-delta Top-K sparsification + symmetric INT8 quantization + `zlib`**.
+A measurement study of what post-quantum cryptography costs in federated learning (FL), and how much of that cost compression recovers. Clients and server authenticate each other with `ML-DSA-65` (NIST FIPS 204), agree on session keys with `ML-KEM-768` (NIST FIPS 203), and encrypt updates with AES-256-GCM. Updates are compressed with Top-K sparsification, INT8 quantization, and `zlib`.
 
-## Key Findings (Honest Summary)
-- **Downlink model broadcasts and `ML-DSA-65` signatures dominate total traffic—not `ML-KEM-768` caching.** With Float32+zlib downlink broadcasts across 15 rounds on non-IID MNIST, downlink accounts for **92.2%** of bidirectional wire traffic in AQ-PQFL (`22,806 KB` of `24,745 KB`) and **55.6%** in the Float32 baseline (`22,838 KB` of `41,071 KB`). `ML-DSA-65` signatures (`387.8 KB`) are **7.3× larger** than cached `ML-KEM-768` handshakes (`53.3 KB`).
-- **Uplink vs. total bidirectional savings.** Sorted-delta Top-K + INT8 + `zlib` cuts uplink payloads by **91.7%** (`148.80 KB` → `12.34 KB` per update), which yields a **39.8% total bidirectional cut** vs. Classical `F32 DL` (**40.1%** vs. Naive PQC `F32 DL`) when downlink stays Float32+zlib. Adding **INT8-quantized aggregated downlink deltas** (`INT8 DL*`) cuts total bidirectional traffic to **`6,137.50 KB`** (**-85.1%** vs. Classical `F32 DL`, **-73.6%** vs. Classical `INT8 DL*`).
-- **No accuracy gain claim.** Across 3 seeds (`42, 123, 2026`), AQ-PQFL averages **`88.72 ± 0.85%`** (`F32 DL`) and **`88.69 ± 0.88%`** (`INT8 DL*`) vs. **`89.19 ± 0.43%`** for `Float32+zlib` (a slight `-0.47%` to `-0.50%` mean accuracy trade-off).
-- **`K=5` is a security policy choice, not a mathematical optimum.** Rekeying every 5 rounds bounds key-compromise exposure to 5 rounds at **`0.22%`** of total bidirectional traffic (`2.73%` of uplink in the 20-round sweep), vs. `1.07%` for per-round rekeying (`K=1`) and unbounded exposure for `static`.
+Every experiment below runs the same protocol code, [fl_protocol.py](fl_protocol.py), either in process or through Flower.
 
-## 1. Multi-Seed Core Benchmark & INT8 Downlink Ablation
+## Key findings
 
-Non-IID **MNIST** (`Dirichlet α=0.5`, 8 clients, 15 rounds, **3 seeds: `42, 123, 2026`**). All baselines use `zlib` compression, `ML-DSA-65` signatures, and exact bidirectional accounting via [accounting.py](accounting.py):
+MNIST with all 60,000 training images, 8 clients, 15 rounds, 10 seeds:
 
-![Benchmark Results](benchmark_results.png)
+- **Post-quantum security adds 2.1% to total traffic without compression, and 15.1% with it.** The extra is about 888 KB in both cases, so it matters more as the rest shrinks.
+- **Signatures are the cost, not key exchange.** `ML-DSA-65` signatures take 853 KB and `ML-KEM-768` 53 KB.
+- **Compression cuts total traffic by 84.4%** (43,317 to 6,770 KB). Compressing only the uplink gives 41.6%, because the model downlink then dominates.
+- **It costs a small but consistent amount of accuracy:** 0.43 ± 0.06 percentage points (paired mean ± standard error).
+- **`K=5` is a policy choice, not an optimum.** It limits a leaked session key to five rounds of updates, and costs 1.52% more traffic than never rotating.
 
-| Architecture | Accuracy (mean ± SD) | Uplink (KB) | Downlink (KB) | KEM HS (KB) | DSA Sig (KB) | AEAD+Hdr (KB) | Total Wire (KB) | Energy (mJ) |
+## 1. Main benchmark
+
+Non-IID MNIST (Dirichlet α=0.5). Accuracy is mean ± SD over 10 seeds; the paired difference is mean ± standard error. Traffic is in KB, both directions. The classical suite is X25519 + Ed25519, with the same protocol and rotation.
+
+![Benchmark results](benchmark_results.png)
+
+| Configuration | Accuracy (%) | vs. first row (pp) | Uplink | Downlink | Key exch. | Signatures | Framing | **Total** |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Classical ECDH + Float32+zlib + ML-DSA-65 (F32 DL) | 89.19 ± 0.43% | 17835.06 | 22837.56 | 7.50 | 387.77 | 3.28 | 41071.17 | 99173.02 |
-| Naive ML-KEM-768 + Float32+zlib + ML-DSA-65 (F32 DL) | 89.19 ± 0.43% | 17835.06 | 22837.56 | 266.25 | 387.77 | 13.36 | 41340.00 | 99821.78 |
-| AQ-PQFL (`ML-KEM K=5 + Top-K+INT8 + ML-DSA-65`, F32 DL) | 88.72 ± 0.85% | 1484.10 | 22806.07 | 53.25 | 387.77 | 13.36 | 24744.56 | 59756.29 |
-| Classical ECDH + Float32+zlib + ML-DSA-65 (INT8 DL\*) | 89.19 ± 0.40% | 17835.63 | 5034.54 | 7.50 | 387.77 | 3.28 | 23268.73 | 56192.17 |
-| **AQ-PQFL (`ML-KEM K=5 + Top-K+INT8 + ML-DSA-65`, INT8 DL\*)** | **88.69 ± 0.88%** | **1484.28** | **4198.84** | **53.25** | **387.77** | **13.36** | **6137.50** | **14832.28** |
+| Classical K=5, Float32 up, Float32 down | 94.89 ± 0.81 | n/a | 19,531 | 22,866 | 2 | 16 | 13 | 42,428 |
+| Post-quantum K=5, Float32 up, Float32 down | 94.89 ± 0.81 | +0.00 ± 0.00 | 19,531 | 22,866 | 53 | 853 | 13 | 43,317 |
+| Post-quantum K=1, Float32 up, Float32 down | 94.89 ± 0.81 | +0.00 ± 0.00 | 19,531 | 22,866 | 266 | 1,163 | 13 | 43,840 |
+| AQ-PQFL K=5, Top-K+INT8 up, Float32 down | 94.49 ± 0.78 | -0.40 ± 0.06 | 1,570 | 22,823 | 53 | 853 | 13 | 25,313 |
+| Classical K=5, Top-K+INT8 up, INT8 down | 94.46 ± 0.82 | -0.43 ± 0.06 | 1,570 | 4,281 | 2 | 16 | 13 | 5,882 |
+| AQ-PQFL K=5, Top-K+INT8 up, INT8 down | 94.46 ± 0.82 | -0.43 ± 0.06 | 1,570 | 4,281 | 53 | 853 | 13 | 6,770 |
 
-> **\*Downlink delta fallback:** `INT8 DL*` broadcasts the INT8-quantized aggregated global update delta after round 1 instead of full `Float32+zlib` weights. Late-joining or dropped clients that miss one or more rounds cannot apply incremental deltas and must fall back to downloading a full model snapshot.
+Classical and post-quantum runs with the same compression train identically, so their accuracy is equal by construction. The INT8 downlink sends the quantized model change to clients whose last update was accepted, and the full model to everyone else.
 
-## 2. Sorted-Delta Compression Ablation & Host-CPU AEAD Benchmark
+## 2. Compression ablation
 
-All four variants use `zlib` compression, cached `ML-KEM-768` (`K=5`), `ML-DSA-65` signatures, and identical downlink accounting (seed `42`, 8 clients, 15 rounds):
+Same protocol, with a Float32 downlink; only the uplink encoding changes. Mean ± SD over 3 seeds.
 
-![Compression Ablation and Cipher Comparison](ablation_results.png)
+![Compression ablation](ablation_results.png)
 
-| Variant | Acc (%) | Avg Uplink (KB) | Uplink Cut | Uplink (KB) | Downlink (KB) | KEM (KB) | DSA (KB) | AEAD (KB) | Total Wire (KB) | Energy (mJ) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Float32 + zlib (Baseline) | 89.27% | 148.80 | 0.00% | 17855.55 | 22838.83 | 53.25 | 387.77 | 13.36 | 41148.76 | 99361.09 |
-| Top-K only (sorted-delta) | 89.40% | 40.35 | 72.88% | 4841.98 | 22801.86 | 53.25 | 387.77 | 13.36 | 28098.22 | 67852.55 |
-| INT8 only (dense) | 89.30% | 29.00 | 80.51% | 3479.66 | 22840.22 | 53.25 | 387.77 | 13.36 | 26774.26 | 64656.47 |
-| **Top-K + INT8 (AQ-PQFL)** | **89.46%** | **12.34** | **91.71%** | **1480.56** | **22800.97** | **53.25** | **387.77** | **13.36** | **24735.92** | **59735.11** |
-
-AEAD cipher micro-benchmark (120 sorted-delta `Top-K + INT8` payloads × 20 repeats):
-
-| Cipher | Overhead / Msg (B) | Avg Encrypt (ms) | Avg Decrypt (ms) | Encrypt (MB/s) | Decrypt (MB/s) |
+| Uplink encoding | Accuracy (%) | KB per update | Uplink cut | Total cut | Total (KB) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| AES-256-GCM | 28 | 0.0044 | 0.0046 | 2763.3 | 2614.4 |
-| ChaCha20-Poly1305 | 28 | 0.0181 | 0.0146 | 665.3 | 825.8 |
+| Float32 + zlib (baseline) | 94.51 ± 1.03 | 162.96 | 0.0% | 0.0% | 43,341 |
+| Top-K only | 93.93 ± 0.92 | 41.95 | 74.26% | 33.61% | 28,774 |
+| INT8 only | 94.49 ± 0.96 | 31.55 | 80.64% | 36.37% | 27,576 |
+| Top-K + INT8 (AQ-PQFL) | 94.00 ± 0.91 | 13.24 | 91.87% | 41.55% | 25,331 |
 
-> **Hardware caveat:** `AES-256-GCM` vs. `ChaCha20-Poly1305` throughput was measured on Apple Silicon (host CPU with hardware AES acceleration). These numbers do **not** represent constrained microcontrollers (e.g., Cortex-M0+/M4 without AES instructions), where constant-time software `ChaCha20-Poly1305` is commonly preferred.
+INT8 alone provides most of the saving. In these runs Top-K accounts for the accuracy loss, and no error feedback is used.
 
-## 3. Key-Rotation Policy Sweep (`ML-KEM-768`)
+**AEAD ciphers.** On update-sized messages, AES-256-GCM encrypts at 3,570 MB/s and ChaCha20-Poly1305 at 1,053 MB/s. This was measured on Apple Silicon, which has AES instructions. It does not carry over to microcontrollers without them, where ChaCha20-Poly1305 is often preferred.
 
-Non-IID **MNIST** (`α=0.5`, 8 clients, 20 rounds, final accuracy `89.83%`). `K=5` is selected as a **security policy choice** limiting any compromised session key's exposure to 5 rounds (`2.73%` of uplink, `0.22%` of total bidirectional traffic). Note that `ML-DSA-65` signatures (`517.03 KB`) exceed `K=5` `ML-KEM-768` handshakes (`71.00 KB`) by **7.3×**, and downlink model broadcasts (`30,417.68 KB`) represent **92.1%** of total traffic:
+## 3. Key-rotation sweep
 
-![Key-Rotation Policy Sweep](rotation_sweep.png)
+20 rounds, INT8 downlink, seed 42. Training is identical for every K, so only traffic changes. Rekey cost is the extra traffic compared with never rotating. It includes the signature on the server's new public key, which is larger than the key exchange itself.
 
-| K | Exposure (rounds) | HS | Uplink (KB) | Downlink (KB) | KEM (KB) | DSA (KB) | AEAD (KB) | Total (KB) | KEM % Up | KEM % Total | Energy (mJ) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 1 | 160 | 1992.17 | 30417.68 | 355.00 | 517.03 | 17.81 | 33299.70 | 12.32% | 1.07% | 80414.69 |
-| 2 | 2 | 80 | 1992.17 | 30417.68 | 177.50 | 517.03 | 17.81 | 33122.20 | 6.56% | 0.54% | 79987.11 |
-| **5 (policy)** | **5** | **32** | **1992.17** | **30417.68** | **71.00** | **517.03** | **17.81** | **33015.70** | **2.73%** | **0.22%** | **79730.03** |
-| 10 | 10 | 16 | 1992.17 | 30417.68 | 35.50 | 517.03 | 17.81 | 32980.20 | 1.39% | 0.11% | 79644.42 |
-| 20 | 20 | 8 | 1992.17 | 30417.68 | 17.75 | 517.03 | 17.81 | 32962.45 | 0.70% | 0.05% | 79601.86 |
-| static | ∞ (20+) | 8 | 1992.17 | 30417.68 | 17.75 | 517.03 | 17.81 | 32962.45 | 0.70% | 0.05% | 79601.86 |
+![Key-rotation sweep](rotation_sweep.png)
 
-## 4. Normal vs. Attack Evaluation (`ML-DSA-65`)
+| K | Rounds exposed per key | Handshakes | Rekey cost (KB) | Rekey cost (%) | Total (KB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | 1 | 160 | 828.43 | 9.65% | 9,409 |
+| 2 | 2 | 80 | 392.41 | 4.57% | 8,973 |
+| 5 (default) | 5 | 32 | 130.8 | 1.52% | 8,712 |
+| 10 | 10 | 16 | 43.6 | 0.51% | 8,624 |
+| 20 | 20 | 8 | 0.0 | 0.0% | 8,581 |
+| static | whole run (20) | 8 | 0.0 | 0.0% | 8,581 |
 
-Both architectures use `zlib` compression and identical downlink accounting (seed `42`, 8 benign clients + 1 rogue attacker injecting `-5×` sign-flipped gradient poisoning every round for 15 rounds):
+## 4. Impersonation attack
 
-![Normal vs. Attack Comparison](attack_comparison.png)
+An extra participant without a registered key submits −5× the mean honest update every round. Mean ± SD over 3 seeds, Float32 downlink.
 
-| Scenario | Architecture | Acc (%) | Rej / Att | Uplink (KB) | Downlink (KB) | KEM (KB) | DSA (KB) | AEAD (KB) | Total (KB) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| normal | Classical / Unauth FL (`X25519 + Float32+zlib`) | 89.27% | 0/0 | 17855.55 | 22838.83 | 7.50 | 0.00 | 3.28 | 40705.16 |
-| normal | AQ-PQFL (`ML-KEM-768 + ML-DSA-65 + Top-K + INT8 + zlib`) | 89.46% | 0/0 | 1480.56 | 22800.97 | 53.25 | 387.77 | 13.36 | 24735.92 |
-| attack | Classical / Unauth FL (`X25519 + Float32+zlib`) | 73.55% | 0/15 | 20638.47 | 22811.35 | 8.44 | 0.00 | 3.69 | 43461.95 |
-| **attack** | **AQ-PQFL (`ML-KEM-768 + ML-DSA-65 + Top-K + INT8 + zlib`)** | **89.46%** | **15/15** | **1668.93** | **22800.97** | **59.91** | **436.25** | **15.03** | **24981.08** |
+![Impersonation attack](attack_comparison.png)
 
-## 5. Loopback CoAP/UDP Transport Benchmark (`aiocoap`)
+| Scenario | Suite | Accuracy (%) | Forged updates rejected | Total (KB) |
+| --- | --- | ---: | ---: | ---: |
+| normal | No signatures (X25519) | 94.00 ± 0.91 | n/a | 24,426 |
+| normal | Classical (X25519 + Ed25519) | 94.00 ± 0.91 | n/a | 24,442 |
+| normal | Post-quantum (ML-KEM-768 + ML-DSA-65) | 94.00 ± 0.91 | n/a | 25,331 |
+| attack | No signatures (X25519) | 90.82 ± 1.40 | 0/45 | 27,434 |
+| attack | Classical (X25519 + Ed25519) | 94.00 ± 0.91 | 45/45 | 27,498 |
+| attack | Post-quantum (ML-KEM-768 + ML-DSA-65) | 94.00 ± 0.91 | 45/45 | 28,562 |
 
-Real encrypted and `ML-DSA-65`-signed updates (both `zlib`-compressed) transmitted over an in-process `aiocoap` IPv6 UDP loopback server/client. The 127B sizing splits payloads into **102-byte application-layer chunks** (`127B - 25B` model) **before** actual CoAP, UDP, and IPv6 headers added on the wire. All updates passed SHA-256 reassembly verification (`4/4`):
+Without signatures the attacker costs 3.2 points of accuracy, with L2 clipping active. Classical signatures stop this attacker as well as post-quantum ones do. What `ML-DSA-65` adds is resistance to forgery by a quantum computer, which this experiment cannot show. A registered client that turns malicious is also not covered (see [Limitations](#limitations)).
 
-![Constrained Transport Benchmark](transport_results.png)
+## 5. Constrained transport
 
-| Architecture | Verified | 102B Chunks | Mean (ms) | Throughput (KB/s) | Uplink (KB) | Downlink (KB) | KEM (KB) | DSA (KB) | AEAD (KB) | Total (KB) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Float32+zlib (`X25519 + ML-DSA-65`) | 4/4 | 6523 | 836.33 | 194.17 | 636.51 | 752.17 | 0.25 | 12.93 | 0.11 | 1401.97 |
-| **AQ-PQFL (`ML-KEM + Top-K + INT8 + ML-DSA-65`)** | **4/4** | **593** | **75.78** | **194.30** | **45.53** | **752.17** | **8.88** | **12.93** | **0.45** | **819.95** |
+Real round-1 client messages (packet, signature, and key-exchange ciphertext) from 4 clients, sent in 102-byte chunks over loopback CoAP/UDP and checked by SHA-256 after reassembly.
 
-AQ-PQFL reduces real loopback uplink latency by **90.9%** and 102B app-layer chunk count by **90.9%**.
+![Transport results](transport_results.png)
 
-## 6. Hardened Flower (`flwr`) Simulation & Security Fixes
+| Configuration | Verified | Uplink sent (KB) | Chunks per update | Mean latency (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Classical, Float32 | 4/4 | 687.67 | 1726.2 | 919.43 |
+| Classical, Top-K+INT8 | 4/4 | 50.68 | 127.5 | 66.26 |
+| AQ-PQFL, Top-K+INT8 | 4/4 | 67.48 | 169.8 | 104.03 |
 
-- **No `pickle` (`compression.py`):** Replaced with strict versioned binary encoding (`AQFL`/`AQFR`), sorted-delta LEB128 varint sparse indices, bounded streaming `zlib` decompression, unique in-bounds index checks, finite-value enforcement, and `expected_shapes` validation.
-- **Mutual Auth, HKDF-SHA256, AAD, & Replay Protection (`pqc_crypto.py`):** Derives session keys via HKDF-SHA256 bound to `version`, `kem_alg`, and `key_epoch`; binds `PacketHeader` as AEAD AAD; signs `header || nonce || ciphertext` with `ML-DSA-65`; rejects duplicate `(client_id, round, key_epoch, nonce)` tuples; and signs both the server's `ML-KEM-768` public key and broadcast global model hashes with the server's `ML-DSA-65` identity key.
-- **Hardened Flower Server (`run_flower_sim.py`):** Persists per-client sessions in Flower's `context.state` (`ConfigRecord`) with zero plaintext keys on disk; accepts **one update per `client_id` per `round`**; and applies `float64`-safe **L2 norm clipping** (`max_norm=5.0`) before uniform-weight FedAvg.
-- **Enforced rotation and freshness:** The server accepts only its current key epoch. Clients refuse broadcasts that are not newer than the last one they accepted, or that were signed for another run or client.
-- **Dropout recovery:** A failed client no longer aborts training. Any sampled client without a verified update gets a fresh signed `ML-KEM-768` key next round. Try it with `python run_flower_sim.py --drop 0:6`.
-- **Bytes as sent:** Models and updates travel as the compressed bytes that are counted. Downlink is counted when sent and uplink when received, including rejected traffic. `Flower KB` is the protobuf message size, measured separately from `ByteLedger`; it excludes gRPC/TLS/IP overhead.
+The post-quantum suite sends 33% more uplink than the classical suite with the same compression. Round 1 is the worst case, because it includes a key exchange.
 
-[flower_summary.csv](flower_summary.csv) (`MNIST α=0.5`, 6 clients, 8 rounds, `48/48` verified): the ledger totals `10,076.20 KB` against `10,092.30 KB` serialized by Flower (0.16% framing). Client shuffling is not seeded yet, so accuracy varies slightly between runs.
+Loopback has no loss or radio airtime, so latency reflects message count and local processing, and it varies between runs. A 102-byte chunk becomes a 127-byte CoAP message. With IPv6 and UDP headers it no longer fits one 127-byte 802.15.4 frame unless 6LoWPAN compresses or fragments it.
 
-| Rnd | Acc (%) | Verified | HS | Clipped | Uplink (KB) | Downlink (KB) | KEM (KB) | DSA (KB) | AEAD (KB) | Total (KB) | Flower KB | Energy (mJ) |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 52.44% | 6/6 | 6 | 0 | 66.17 | 1128.26 | 13.31 | 58.17 | 0.67 | 1266.58 | 1268.93 | 3059.48 |
-| 2 | 67.89% | 6/6 | 0 | 0 | 71.38 | 1136.97 | 0.00 | 38.78 | 0.67 | 1247.79 | 1249.69 | 3013.56 |
-| 3 | 79.67% | 6/6 | 0 | 0 | 72.87 | 1138.56 | 0.00 | 38.78 | 0.67 | 1250.88 | 1252.78 | 3021.50 |
-| 4 | 83.96% | 6/6 | 0 | 0 | 73.80 | 1139.62 | 0.00 | 38.78 | 0.67 | 1252.87 | 1254.77 | 3026.78 |
-| 5 | 85.53% | 6/6 | 0 | 0 | 75.80 | 1140.33 | 0.00 | 38.78 | 0.67 | 1255.58 | 1257.48 | 3032.80 |
-| 6 | 86.76% | 6/6 | 6 | 0 | 75.43 | 1140.98 | 13.31 | 58.17 | 0.67 | 1288.56 | 1290.92 | 3112.16 |
-| 7 | 87.59% | 6/6 | 0 | 0 | 76.24 | 1141.23 | 0.00 | 38.78 | 0.67 | 1256.92 | 1258.82 | 3035.20 |
-| 8 | 88.4% | 6/6 | 0 | 0 | 76.39 | 1141.18 | 0.00 | 38.78 | 0.67 | 1257.02 | 1258.91 | 3035.69 |
+## 6. Flower integration
+
+[run_flower_sim.py](run_flower_sim.py) runs the protocol through Flower's `ServerApp` and `ClientApp` (6 clients, 8 rounds, seed 42):
+
+| Round | Accuracy (%) | Verified | Handshakes | Ledger (KB) | Flower messages (KB) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 78.36 | 6/6 | 6 | 1274.71 | 1277.08 |
+| 2 | 87.35 | 6/6 | 0 | 1256.55 | 1258.46 |
+| 3 | 89.22 | 6/6 | 0 | 1258.73 | 1260.64 |
+| 4 | 91.18 | 6/6 | 0 | 1260.41 | 1262.32 |
+| 5 | 91.58 | 6/6 | 0 | 1260.73 | 1262.64 |
+| 6 | 93.19 | 6/6 | 6 | 1294.93 | 1297.29 |
+| 7 | 94.2 | 6/6 | 0 | 1261.36 | 1263.27 |
+| 8 | 94.18 | 6/6 | 0 | 1263.32 | 1265.23 |
+
+The ledger totals 10,130.74 KB and Flower's own protobuf messages 10,146.93 KB, a 0.16% difference. gRPC, TLS, and IP overhead is not included. For the same settings, `fl_simulation.run_federation` gives the same accuracy in every round.
+
+### Protocol rules
+
+- **Mutual authentication:** clients sign every update. The server signs every model and key-exchange key, bound to the run, round, key epoch, and (for keys) the target client.
+- **Freshness:** the server accepts only its current round, model, and key epoch, and one update per client per round. Clients refuse broadcasts that are not newer than the last one they accepted.
+- **Recovery:** a client that drops out or is rejected gets a new key and the full model next round. Try `python run_flower_sim.py --drop 0:6`.
+- **Strict decoding:** no `pickle`. Every payload is checked against the model's layer names and shapes before memory is allocated, and decompression is bounded.
+- **Aggregation:** L2 clipping (`max_norm=5.0`), then equal weights, because the server cannot verify a client's claimed sample count.
 
 ## Limitations
-- **Registered-insider poisoning:** Per-update L2 norm clipping prevents extreme magnitudes (e.g., `1e30`) from blowing up model weights, but it is **not** a full Byzantine-robust aggregation rule (a compromised registered client can still craft bounded directional poisoning attacks; defenses like Krum, Trimmed Mean, or coordinate-wise Median are out of scope).
-- **Server visibility / privacy:** The server decrypts client updates in plaintext prior to aggregation. This prototype protects confidentiality and integrity *in transit* against network eavesdroppers and impersonators—it does **not** protect client updates from an honest-but-curious or compromised server (no Secure Aggregation, homomorphic encryption, or differential privacy).
-- **Scope of the `15/15` attack result:** The Normal vs. Attack table only demonstrates that `ML-DSA-65` signature verification blocks an *unauthenticated / impersonating* rogue client when compared against an unauthenticated baseline; it does not evaluate adaptive or insider attacks.
-- **Dataset & hardware simulation:** Experiments run on **MNIST** with an analytical 250 kbps IEEE 802.15.4 energy model and loopback UDP/CoAP sockets on Apple Silicon—not real IoT intrusion datasets (e.g., CIC-IoT-2023) or power/RAM measurements on physical microcontroller hardware (e.g., Cortex-M4 / nRF52840 / ESP32).
-- **Single-seed secondary tables:** Multi-seed `mean ± SD` (`42, 123, 2026`) is reported in `run_benchmark.py` (`benchmark_summary.csv`). The ablation (`run_ablation.py`), rotation sweep (`run_rotation_sweep.py`), and attack evaluation (`run_attack_eval.py`) tables currently use a single seed (`42`).
 
-## Project Structure
-- `accounting.py` — Shared `ByteLedger` and `account_round_bytes(...)` conservation helper.
-- `compression.py` — Sorted-delta Top-K sparsification, symmetric `INT8` quantization, strict non-pickle binary format, and 127B radio energy model.
-- `pqc_crypto.py` — `ML-KEM-768` + HKDF-SHA256, authenticated `PacketHeader` AAD, replay protection cache, `ML-DSA-65` signing/verification, and `X25519` baseline.
-- `model_and_data.py` — `MNISTClassifier`, `EdgeIoTClassifier`, Dirichlet non-IID partitioning, and dataset loaders.
-- `run_benchmark.py` — Multi-seed apples-to-apples byte-budget benchmark (`--seeds 42,123,2026`).
-- `run_ablation.py` — Sorted-delta compression ablation and host-CPU AEAD cipher benchmark.
-- `run_rotation_sweep.py` — `ML-KEM-768` rotation policy sweep (`K ∈ {1, 2, 5, 10, 20, static}`).
-- `run_attack_eval.py` — Normal vs. `-5×` sign-flip poisoning evaluation with `ML-DSA-65`.
-- `run_transport_eval.py` — Loopback `aiocoap` CoAP/UDP 102B app-layer chunked transport benchmark.
-- `run_flower_sim.py` — Hardened Flower (`flwr`) `ServerApp`/`ClientApp` simulation.
-- `tests/test_security.py` — 30 security, protocol, and byte-accounting tests.
-- `tests/test_flower_live.py` — Live Flower run with a client dropped in a rekey round (slower).
+- **Malicious registered clients:** clipping bounds an update's size, not its direction, and 5.0 is loose compared with typical honest updates. Robust aggregation such as Krum or trimmed mean is not implemented.
+- **Server trust:** the server sees each client's update in plaintext. There is no secure aggregation or differential privacy.
+- **Simulation only:** there are no measurements on microcontrollers, real radios, or lossy links. The `127B Frames (min)` column in the CSV files is a lower bound calculated from byte counts.
+- **MNIST only:** one small image dataset and one small model, not IoT traffic.
+- **Small samples:** the ablation and attack tables use 3 seeds and the rotation sweep uses 1. A seed changes the data split as well as the training.
+
+## Project structure
+
+- `fl_protocol.py`: the round protocol for server and client, shared by everything below.
+- `fl_simulation.py`: in-process training over that protocol, and the parallel experiment runner.
+- `pqc_crypto.py`: key exchange, signatures, session keys, packet header, and replay cache.
+- `compression.py`: Top-K, INT8, and the binary payload format.
+- `accounting.py`: `ByteLedger`, which counts traffic by component.
+- `model_and_data.py`: models, datasets, and the non-IID split.
+- `plotting.py`: shared chart helpers.
+- `run_benchmark.py`, `run_ablation.py`, `run_rotation_sweep.py`, `run_attack_eval.py`, `run_transport_eval.py`, `run_flower_sim.py`: the experiments in sections 1 to 6.
+- `tests/test_security.py`: unit tests. `tests/test_flower_live.py`: live Flower runs, slower.
 
 ## Quickstart
 
@@ -137,21 +148,23 @@ python3.11 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 python -m unittest discover -s tests -p "test_security.py" -v
-python -m unittest tests.test_flower_live -v   # live Flower run, slower
-python run_benchmark.py --dataset mnist --alpha 0.5 --rounds 15 --clients 8 --seeds 42,123,2026
+python -m unittest tests.test_flower_live -v   # live Flower runs, slower
+python run_benchmark.py        # 60 runs in parallel, about 3 minutes on 10 cores
 python run_ablation.py
 python run_rotation_sweep.py
-python run_attack_eval.py --mode both
+python run_attack_eval.py
 python run_transport_eval.py
 python run_flower_sim.py
 ```
+
+Accuracy and byte counts are reproducible for a given seed on the same machine. Add `--train-samples 8000` for a quicker run on a class-balanced subset.
 
 ## Running with Docker / OrbStack
 
 The [Dockerfile](Dockerfile) uses a multi-stage `python:3.11-slim` build that compiles `liboqs 0.17.0` from source and installs [requirements.txt](requirements.txt). [docker-compose.yml](docker-compose.yml) runs the suite cleanly and includes an optional `eclipse-mosquitto:2` broker profile for MQTT QoS 1 transport benchmarking over a real container bridge network.
 
 ```bash
-# Build image and run the 30 security, protocol & byte-accounting tests
+# Build image and run the unit tests
 docker compose run --rm aq-pqfl
 
 # Run any benchmark inside the container (outputs persist to the host directory)

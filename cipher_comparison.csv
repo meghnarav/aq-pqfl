@@ -1,3 +1,3 @@
-Cipher,Key Bits,Overhead per Msg (bytes),Total Framing Overhead (KB),Avg Encrypt Time (ms),Avg Decrypt Time (ms),Encrypt Throughput (MB/s),Decrypt Throughput (MB/s),Platform Note
-AES-256-GCM,256,28,3.28,0.0044,0.0046,2763.3,2614.4,Apple Silicon / host CPU (HW AES acceleration; not MCU)
-ChaCha20-Poly1305,256,28,3.28,0.0181,0.0146,665.3,825.8,Apple Silicon / host CPU (HW AES acceleration; not MCU)
+Cipher,Message Size (B),Overhead per Msg (B),Avg Encrypt (ms),Avg Decrypt (ms),Encrypt (MB/s),Decrypt (MB/s),Platform Note
+AES-256-GCM,13559,28,0.0036,0.0034,3570.1,3782.9,Host CPU with AES instructions; not a microcontroller
+ChaCha20-Poly1305,13559,28,0.0123,0.0122,1053.2,1056.2,Host CPU with AES instructions; not a microcontroller

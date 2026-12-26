@@ -8,6 +8,7 @@ dropped in a rekey round. Slower than test_security.py, so it lives in its own f
 import unittest
 
 import run_flower_sim
+from fl_simulation import FederationConfig, run_federation
 
 
 class TestFlowerLive(unittest.TestCase):
@@ -24,6 +25,18 @@ class TestFlowerLive(unittest.TestCase):
             gap = r["serialized_bytes"] - r["ledger"].total_wire_bytes
             self.assertGreater(gap, 0)
             self.assertLessEqual(gap, 1024 * messages)
+
+    def test_flower_matches_the_in_process_simulator(self):
+        logs = run_flower_sim.run_flower(
+            dataset="synthetic", num_clients=3, num_rounds=3, output_csv=None, downlink_mode="int8",
+        )
+        expected = run_federation(FederationConfig(
+            dataset="synthetic", num_clients=3, num_rounds=3, downlink_mode="int8",
+        ))
+        self.assertEqual([r["accuracy"] for r in logs], expected["accuracy"])
+        self.assertEqual(
+            sum(r["ledger"].total_wire_bytes for r in logs), expected["ledger"].total_wire_bytes
+        )
 
 
 if __name__ == "__main__":
