@@ -91,20 +91,23 @@ AQ-PQFL reduces real loopback uplink latency by **90.9%** and 102B app-layer chu
 
 - **No `pickle` (`compression.py`):** Replaced with strict versioned binary encoding (`AQFL`/`AQFR`), sorted-delta LEB128 varint sparse indices, bounded streaming `zlib` decompression, unique in-bounds index checks, finite-value enforcement, and `expected_shapes` validation.
 - **Mutual Auth, HKDF-SHA256, AAD, & Replay Protection (`pqc_crypto.py`):** Derives session keys via HKDF-SHA256 bound to `version`, `kem_alg`, and `key_epoch`; binds `PacketHeader` as AEAD AAD; signs `header || nonce || ciphertext` with `ML-DSA-65`; rejects duplicate `(client_id, round, key_epoch, nonce)` tuples; and signs both the server's `ML-KEM-768` public key and broadcast global model hashes with the server's `ML-DSA-65` identity key.
-- **Hardened Flower Server (`run_flower_sim.py`):** Persists per-client sessions in Flower's `context.state` (`ConfigRecord`) with zero plaintext keys on disk; enforces strictly **one update per `client_id` per `round`** (rejecting duplicates even with fresh nonces); applies `float64`-safe **L2 norm clipping** (`max_norm=5.0`) before uniform-weight FedAvg; and uses `ByteLedger` for exact bidirectional accounting.
+- **Hardened Flower Server (`run_flower_sim.py`):** Persists per-client sessions in Flower's `context.state` (`ConfigRecord`) with zero plaintext keys on disk; accepts **one update per `client_id` per `round`**; and applies `float64`-safe **L2 norm clipping** (`max_norm=5.0`) before uniform-weight FedAvg.
+- **Enforced rotation and freshness:** The server accepts only its current key epoch. Clients refuse broadcasts that are not newer than the last one they accepted, or that were signed for another run or client.
+- **Dropout recovery:** A failed client no longer aborts training. Any sampled client without a verified update gets a fresh signed `ML-KEM-768` key next round. Try it with `python run_flower_sim.py --drop 0:6`.
+- **Bytes as sent:** Models and updates travel as the compressed bytes that are counted. Downlink is counted when sent and uplink when received, including rejected traffic. `Flower KB` is the protobuf message size, measured separately from `ByteLedger`; it excludes gRPC/TLS/IP overhead.
 
-Regenerated [flower_summary.csv](flower_summary.csv) (`MNIST α=0.5`, 6 clients, 8 rounds, `16.01s`, **`48/48` verified**, handshakes strictly **`[6, 0, 0, 0, 0, 6, 0, 0]`**):
+[flower_summary.csv](flower_summary.csv) (`MNIST α=0.5`, 6 clients, 8 rounds, `48/48` verified): the ledger totals `10,076.20 KB` against `10,092.30 KB` serialized by Flower (0.16% framing). Client shuffling is not seeded yet, so accuracy varies slightly between runs.
 
-| Rnd | Acc (%) | Verified | HS | Clipped | Uplink (KB) | Downlink (KB) | KEM (KB) | DSA (KB) | AEAD (KB) | Total (KB) | Energy (mJ) |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 58.62% | 6/6 | 6 | 0 | 65.80 | 1128.26 | 13.31 | 58.17 | 0.67 | 1266.21 | 3057.81 |
-| 2 | 70.70% | 6/6 | 0 | 0 | 72.24 | 1136.99 | 0.00 | 38.78 | 0.67 | 1248.68 | 3015.48 |
-| 3 | 78.91% | 6/6 | 0 | 0 | 72.79 | 1138.38 | 0.00 | 38.78 | 0.67 | 1250.62 | 3020.29 |
-| 4 | 84.74% | 6/6 | 0 | 0 | 73.74 | 1139.67 | 0.00 | 38.78 | 0.67 | 1252.85 | 3025.58 |
-| 5 | 85.93% | 6/6 | 0 | 0 | 74.79 | 1140.55 | 0.00 | 38.78 | 0.67 | 1254.79 | 3030.39 |
-| 6 | 86.94% | 6/6 | 6 | 0 | 76.04 | 1140.71 | 13.31 | 58.17 | 0.67 | 1288.90 | 3112.64 |
-| 7 | 88.38% | 6/6 | 0 | 0 | 76.93 | 1140.92 | 0.00 | 38.78 | 0.67 | 1257.30 | 3036.16 |
-| 8 | 87.94% | 6/6 | 0 | 0 | 77.22 | 1141.44 | 0.00 | 38.78 | 0.67 | 1258.11 | 3038.33 |
+| Rnd | Acc (%) | Verified | HS | Clipped | Uplink (KB) | Downlink (KB) | KEM (KB) | DSA (KB) | AEAD (KB) | Total (KB) | Flower KB | Energy (mJ) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 52.44% | 6/6 | 6 | 0 | 66.17 | 1128.26 | 13.31 | 58.17 | 0.67 | 1266.58 | 1268.93 | 3059.48 |
+| 2 | 67.89% | 6/6 | 0 | 0 | 71.38 | 1136.97 | 0.00 | 38.78 | 0.67 | 1247.79 | 1249.69 | 3013.56 |
+| 3 | 79.67% | 6/6 | 0 | 0 | 72.87 | 1138.56 | 0.00 | 38.78 | 0.67 | 1250.88 | 1252.78 | 3021.50 |
+| 4 | 83.96% | 6/6 | 0 | 0 | 73.80 | 1139.62 | 0.00 | 38.78 | 0.67 | 1252.87 | 1254.77 | 3026.78 |
+| 5 | 85.53% | 6/6 | 0 | 0 | 75.80 | 1140.33 | 0.00 | 38.78 | 0.67 | 1255.58 | 1257.48 | 3032.80 |
+| 6 | 86.76% | 6/6 | 6 | 0 | 75.43 | 1140.98 | 13.31 | 58.17 | 0.67 | 1288.56 | 1290.92 | 3112.16 |
+| 7 | 87.59% | 6/6 | 0 | 0 | 76.24 | 1141.23 | 0.00 | 38.78 | 0.67 | 1256.92 | 1258.82 | 3035.20 |
+| 8 | 88.4% | 6/6 | 0 | 0 | 76.39 | 1141.18 | 0.00 | 38.78 | 0.67 | 1257.02 | 1258.91 | 3035.69 |
 
 ## Limitations
 - **Registered-insider poisoning:** Per-update L2 norm clipping prevents extreme magnitudes (e.g., `1e30`) from blowing up model weights, but it is **not** a full Byzantine-robust aggregation rule (a compromised registered client can still craft bounded directional poisoning attacks; defenses like Krum, Trimmed Mean, or coordinate-wise Median are out of scope).
@@ -124,7 +127,8 @@ Regenerated [flower_summary.csv](flower_summary.csv) (`MNIST α=0.5`, 6 clients,
 - `run_attack_eval.py` — Normal vs. `-5×` sign-flip poisoning evaluation with `ML-DSA-65`.
 - `run_transport_eval.py` — Loopback `aiocoap` CoAP/UDP 102B app-layer chunked transport benchmark.
 - `run_flower_sim.py` — Hardened Flower (`flwr`) `ServerApp`/`ClientApp` simulation.
-- `tests/test_security.py` — 16 security and byte-conservation regression tests.
+- `tests/test_security.py` — 30 security, protocol, and byte-accounting tests.
+- `tests/test_flower_live.py` — Live Flower run with a client dropped in a rekey round (slower).
 
 ## Quickstart
 
@@ -133,6 +137,7 @@ python3.11 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 python -m unittest discover -s tests -p "test_security.py" -v
+python -m unittest tests.test_flower_live -v   # live Flower run, slower
 python run_benchmark.py --dataset mnist --alpha 0.5 --rounds 15 --clients 8 --seeds 42,123,2026
 python run_ablation.py
 python run_rotation_sweep.py
@@ -146,7 +151,7 @@ python run_flower_sim.py
 The [Dockerfile](Dockerfile) uses a multi-stage `python:3.11-slim` build that compiles `liboqs 0.17.0` from source and installs [requirements.txt](requirements.txt). [docker-compose.yml](docker-compose.yml) runs the suite cleanly and includes an optional `eclipse-mosquitto:2` broker profile for MQTT QoS 1 transport benchmarking over a real container bridge network.
 
 ```bash
-# Build image and run the 16 security & byte-conservation tests
+# Build image and run the 30 security, protocol & byte-accounting tests
 docker compose run --rm aq-pqfl
 
 # Run any benchmark inside the container (outputs persist to the host directory)
