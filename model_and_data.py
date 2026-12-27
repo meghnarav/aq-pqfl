@@ -2,11 +2,13 @@
 Lightweight Edge IoT & MNIST Models with Non-IID Dirichlet Federated Dataset Partitioning.
 """
 
+from functools import lru_cache
+
 import numpy as np
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader, Subset, TensorDataset
-from torchvision import datasets, transforms
+from torch.utils.data import DataLoader, TensorDataset
+from torchvision import datasets
 
 
 class EdgeIoTClassifier(nn.Module):
@@ -186,27 +188,41 @@ def _stratified_subset_indices(targets: np.ndarray, max_samples: int, seed: int 
     return arr
 
 
+@lru_cache(maxsize=1)
+def _load_mnist(data_dir: str) -> tuple[torch.Tensor, ...]:
+    """Normalized MNIST as in-memory tensors, loaded once per process."""
+    out = []
+    for train in (True, False):
+        ds = datasets.MNIST(root=data_dir, train=train, download=True)
+        images = ((ds.data.float() / 255 - 0.1307) / 0.3081).unsqueeze(1)
+        out += [images, ds.targets]
+    return tuple(out)
+
+
+def _client_loader(images: torch.Tensor, labels: torch.Tensor, batch_size: int) -> DataLoader:
+    """Loader with its own generator, so `train_local_client` can seed its shuffling."""
+    return DataLoader(
+        TensorDataset(images, labels), batch_size=batch_size, shuffle=True, generator=torch.Generator()
+    )
+
+
 def create_non_iid_mnist_datasets(
     num_clients: int = 8,
     alpha: float = 0.5,
-    max_train_samples: int | None = 8000,
+    max_train_samples: int | None = None,
     batch_size: int = 32,
     data_dir: str = "data",
     seed: int = 42,
 ):
     """
     Downloads MNIST via torchvision (cached in `data_dir`) and partitions training data
-    across clients using a non-IID Dirichlet(alpha) split.
+    across clients using a non-IID Dirichlet(alpha) split. Uses all 60,000 training
+    images unless `max_train_samples` asks for a class-balanced subset.
     """
-    transform = transforms.Compose([
-        transforms.ToTensor(),
-        transforms.Normalize((0.1307,), (0.3081,)),
-    ])
-    train_ds = datasets.MNIST(root=data_dir, train=True, download=True, transform=transform)
-    test_ds = datasets.MNIST(root=data_dir, train=False, download=True, transform=transform)
+    train_x, train_y, test_x, test_y = _load_mnist(data_dir)
 
-    all_targets = train_ds.targets.numpy()
-    if max_train_samples is not None and max_train_samples < len(train_ds):
+    all_targets = train_y.numpy()
+    if max_train_samples is not None and max_train_samples < len(all_targets):
         subset_idx = _stratified_subset_indices(all_targets, max_train_samples, seed=seed)
         sub_targets = all_targets[subset_idx]
         local_partitions = dirichlet_partition(sub_targets, num_clients=num_clients, alpha=alpha, seed=seed)
@@ -217,14 +233,12 @@ def create_non_iid_mnist_datasets(
     client_loaders = []
     client_targets = []
     for idxs in partitions:
-        client_subset = Subset(train_ds, idxs.tolist())
-        # Use a deterministic per-client shuffle generator for reproducible runs across modes.
-        client_loaders.append(DataLoader(client_subset, batch_size=batch_size, shuffle=True))
+        client_loaders.append(_client_loader(train_x[idxs], train_y[idxs], batch_size))
         client_targets.append(all_targets[idxs])
 
-    test_loader = DataLoader(test_ds, batch_size=256, shuffle=False)
+    test_loader = DataLoader(TensorDataset(test_x, test_y), batch_size=1000, shuffle=False)
     counts, stats = summarize_client_distributions(client_targets, num_classes=10)
-    return client_loaders, test_loader, counts, stats, len(test_ds)
+    return client_loaders, test_loader, counts, stats, len(test_y)
 
 
 def create_non_iid_iot_datasets(
@@ -253,8 +267,7 @@ def create_non_iid_iot_datasets(
     for idxs in partitions:
         X_c = X_all[idxs]
         y_c = y_all[idxs]
-        ds = TensorDataset(torch.from_numpy(X_c), torch.from_numpy(y_c).long())
-        client_loaders.append(DataLoader(ds, batch_size=32, shuffle=True))
+        client_loaders.append(_client_loader(torch.from_numpy(X_c), torch.from_numpy(y_c).long(), 32))
         client_targets.append(y_c)
 
     y_test = rng.integers(0, num_classes, size=600)
@@ -270,11 +283,12 @@ def load_federated_dataset(
     num_clients: int = 8,
     alpha: float = 0.5,
     seed: int = 42,
+    max_train_samples: int | None = None,
 ):
     """Unified factory returning model constructor, client/test loaders, and split metadata."""
     if dataset == "mnist":
         client_loaders, test_loader, counts, stats, test_samples = create_non_iid_mnist_datasets(
-            num_clients=num_clients, alpha=alpha, seed=seed
+            num_clients=num_clients, alpha=alpha, seed=seed, max_train_samples=max_train_samples
         )
         return {
             "name": "mnist",

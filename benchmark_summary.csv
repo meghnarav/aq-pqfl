@@ -1,6 +1,7 @@
-Architecture,Seeds,Final Accuracy Mean (%),Final Accuracy SD (%),Uplink Payload (KB),Downlink Model (KB),KEM Handshake (KB),DSA Signature (KB),AEAD Framing (KB),Total Wire Data (KB),Total 127B MTU Fragments,Total Radio Energy (mJ)
-Classical ECDH + Float32+zlib + ML-DSA-65 (F32 DL),3,89.19,0.43,17835.06,22837.56,7.5,387.77,3.28,41071.17,412382,99173.02
-Naive ML-KEM-768 + Float32+zlib + ML-DSA-65 (F32 DL),3,89.19,0.43,17835.06,22837.56,266.25,387.77,13.36,41340.0,415080,99821.78
-"AQ-PQFL (ML-KEM K=5 + Top-K+INT8 + ML-DSA-65, F32 DL)",3,88.72,0.85,1484.1,22806.07,53.25,387.77,13.36,24744.56,248479,59756.29
-Classical ECDH + Float32+zlib + ML-DSA-65 (INT8 DL*),3,89.19,0.4,17835.63,5034.54,7.5,387.77,3.28,23268.73,233659,56192.17
-"AQ-PQFL (ML-KEM K=5 + Top-K+INT8 + ML-DSA-65, INT8 DL*)",3,88.69,0.88,1484.28,4198.84,53.25,387.77,13.36,6137.5,61676,14832.28
+Configuration,Seeds,Accuracy Mean (%),Accuracy SD (%),Paired Diff vs First Row (pp),Paired Diff SE (pp),Uplink Payload (KB),Downlink Model (KB),Key Exchange (KB),Signatures (KB),Header + AEAD (KB),Total Wire Data (KB),127B Frames (min),Clipped Updates
+"Classical K=5, Float32 up, Float32 down",10,94.89,0.81,0.0,0.0,19531.39,22865.61,1.5,16.5,13.36,42428.36,426060,0
+"Post-quantum K=5, Float32 up, Float32 down",10,94.89,0.81,0.0,0.0,19531.39,22865.61,53.25,853.1,13.36,43316.71,434984,0
+"Post-quantum K=1, Float32 up, Float32 down",10,94.89,0.81,0.0,0.0,19531.39,22865.61,266.25,1163.32,13.36,43839.93,440235,0
+"AQ-PQFL K=5, Top-K+INT8 up, Float32 down",10,94.49,0.78,-0.4,0.06,1569.98,22823.07,53.25,853.1,13.36,25312.76,254242,0
+"Classical K=5, Top-K+INT8 up, INT8 down",10,94.46,0.82,-0.43,0.06,1569.77,4281.0,1.5,16.5,13.36,5882.14,59171,0
+"AQ-PQFL K=5, Top-K+INT8 up, INT8 down",10,94.46,0.82,-0.43,0.06,1569.77,4281.0,53.25,853.1,13.36,6770.49,68089,0

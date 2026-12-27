@@ -1,5 +1,7 @@
-Scenario,Architecture,Final Accuracy (%),Acc Delta vs Normal (%),Malicious Attempted,Malicious Rejected,Malicious Accepted,Rejection Rate (%),Uplink Payload (KB),Downlink Model (KB),KEM Handshake (KB),DSA Signature (KB),AEAD Framing (KB),Total Wire Data (KB),Total Energy (mJ),Total Crypto Time (ms)
-normal,Classical / Unauth FL (X25519 + Float32+zlib),89.27,0.0,0,0,0,0.0,17855.55,22838.83,7.5,0.0,3.28,40705.16,98289.71,39.62
-normal,AQ-PQFL (ML-KEM-768 + ML-DSA-65 + Top-K + INT8 + zlib),89.46,0.0,0,0,0,0.0,1480.56,22800.97,53.25,387.77,13.36,24735.92,59735.11,63.51
-attack,Classical / Unauth FL (X25519 + Float32+zlib),73.55,-15.72,15,0,15,0.0,20638.47,22811.35,8.44,0.0,3.69,43461.95,104947.15,26.74
-attack,AQ-PQFL (ML-KEM-768 + ML-DSA-65 + Top-K + INT8 + zlib),89.46,0.0,15,15,0,100.0,1668.93,22800.97,59.91,436.25,15.03,24981.08,60328.88,65.16
+Scenario,Suite,Seeds,Accuracy Mean (%),Accuracy SD (%),Forged Updates Sent,Rejected Updates,Clipped Updates,Uplink Payload (KB),Downlink Model (KB),Key Exchange (KB),Signatures (KB),Header + AEAD (KB),Total Wire Data (KB)
+normal,No signatures (X25519),3,94.0,0.91,0,0,0,1588.96,22822.04,1.5,0.0,13.36,24425.86
+normal,Classical (X25519 + Ed25519),3,94.0,0.91,0,0,0,1588.96,22822.04,1.5,16.5,13.36,24442.36
+normal,Post-quantum (ML-KEM-768 + ML-DSA-65),3,94.0,0.91,0,0,0,1588.96,22822.04,53.25,853.1,13.36,25330.71
+attack,No signatures (X25519),3,90.82,1.4,45,0,9,1762.79,25654.85,1.69,0.0,14.99,27434.32
+attack,Classical (X25519 + Ed25519),3,94.0,0.91,45,45,0,1786.87,25674.8,2.44,19.31,15.03,27498.45
+attack,Post-quantum (ML-KEM-768 + ML-DSA-65),3,94.0,0.91,45,45,0,1786.87,25674.8,86.53,998.52,15.03,28561.75
