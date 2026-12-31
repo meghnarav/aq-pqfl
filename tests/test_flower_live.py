@@ -8,6 +8,7 @@ dropped in a rekey round. Slower than test_security.py, so it lives in its own f
 import unittest
 
 import run_flower_sim
+from accounting import COMPONENT_KEYS
 from fl_simulation import FederationConfig, run_federation
 
 
@@ -34,9 +35,17 @@ class TestFlowerLive(unittest.TestCase):
             dataset="synthetic", num_clients=3, num_rounds=3, downlink_mode="int8",
         ))
         self.assertEqual([r["accuracy"] for r in logs], expected["accuracy"])
-        self.assertEqual(
-            sum(r["ledger"].total_wire_bytes for r in logs), expected["ledger"].total_wire_bytes
-        )
+        self.assertEqual([r["handshakes"] for r in logs], expected["handshakes"])
+        # Compressed sizes depend on the last bits of floating-point training, which can differ
+        # between Flower's worker processes and this one on some CPUs. The rest must be exact.
+        float_dependent = {"uplink_payload_bytes", "downlink_model_bytes"}
+        tolerance = expected["ledger"].total_wire_bytes // 1000
+        for key in COMPONENT_KEYS:
+            with self.subTest(component=key):
+                self.assertAlmostEqual(
+                    sum(getattr(r["ledger"], key) for r in logs), getattr(expected["ledger"], key),
+                    delta=tolerance if key in float_dependent else 0,
+                )
 
 
 if __name__ == "__main__":
