@@ -179,3 +179,6 @@ docker compose --profile mqtt up --abort-on-container-exit --exit-code-from mqtt
 docker compose --profile mqtt down
 ```
 
+## Copyright
+
+Copyright © 2027 Meghna Ravikumar. All rights reserved. No part of this software may be reproduced or distributed without permission.
