@@ -18,8 +18,8 @@ import numpy as np
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
 
 from accounting import ACCOUNTING_CSV_COLUMNS
-from fl_simulation import FederationConfig, mean_ledger, mean_sd, parse_seeds, run_many
-from model_and_data import load_federated_dataset
+from fl_simulation import FederationConfig, mean_ledger, mean_sd, output_path, parse_seeds, run_many
+from model_and_data import DATASETS, default_clients, load_federated_dataset
 from plotting import save, stacked_bytes
 
 
@@ -70,16 +70,18 @@ def benchmark_ciphers(payloads: list[bytes], repeats: int = 20) -> list[dict]:
 
 def parse_args():
     parser = argparse.ArgumentParser(description="AQ-PQFL compression ablation and cipher benchmark")
-    parser.add_argument("--dataset", default="mnist", choices=["mnist", "synthetic"])
+    parser.add_argument("--dataset", default="mnist", choices=DATASETS)
     parser.add_argument("--alpha", type=float, default=0.5)
     parser.add_argument("--rounds", type=int, default=15)
-    parser.add_argument("--clients", type=int, default=8)
+    parser.add_argument("--clients", type=int, default=None, help="Honest clients (default: 8, or 9 for nbaiot)")
     parser.add_argument("--seeds", default="42,123,2026")
     parser.add_argument("--top-k", type=float, default=0.20)
     parser.add_argument("--train-samples", type=int, default=None, help="MNIST subset size (default: all 60,000)")
     parser.add_argument("--cipher-repeats", type=int, default=20)
     parser.add_argument("--workers", type=int, default=None)
-    return parser.parse_args()
+    args = parser.parse_args()
+    args.clients = args.clients or default_clients(args.dataset)
+    return args
 
 
 def main():
@@ -117,7 +119,7 @@ def main():
             "frames": round(np.mean([r["frames"] for r in runs])),
         })
 
-    with open("ablation_summary.csv", "w", newline="") as f:
+    with open(output_path(args.dataset, "ablation_summary.csv"), "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(
             ["Variant", "Seeds", "Accuracy Mean (%)", "Accuracy SD (%)", "Avg Update (KB)", "Uplink Cut (%)", "Total Cut (%)"]
@@ -138,7 +140,7 @@ def main():
     # The cipher only sees opaque bytes, so random data of the measured size is equivalent.
     size = round(rows[-1]["per_update_kb"] * 1024)
     cipher_rows = benchmark_ciphers([os.urandom(size) for _ in range(120)], repeats=args.cipher_repeats)
-    with open("cipher_comparison.csv", "w", newline="") as f:
+    with open(output_path(args.dataset, "cipher_comparison.csv"), "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow([
             "Cipher", "Message Size (B)", "Overhead per Msg (B)", "Avg Encrypt (ms)", "Avg Decrypt (ms)",
@@ -168,8 +170,8 @@ def main():
     fig.suptitle(
         f"{args.dataset.upper()}, α={args.alpha}, {args.clients} clients, {args.rounds} rounds, mean of {len(seeds)} seeds"
     )
-    save(fig, "ablation_results.png")
-    print("Saved ablation_summary.csv, cipher_comparison.csv, and ablation_results.png")
+    save(fig, output_path(args.dataset, "ablation_results.png"))
+    print("Saved " + ", ".join(output_path(args.dataset, n) for n in ("ablation_summary.csv", "cipher_comparison.csv", "ablation_results.png")))
 
 
 if __name__ == "__main__":

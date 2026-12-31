@@ -16,8 +16,8 @@ import matplotlib.pyplot as plt
 
 from accounting import ACCOUNTING_CSV_COLUMNS
 from fl_protocol import ROTATION_INTERVAL
-from fl_simulation import FederationConfig, run_many
-from model_and_data import load_federated_dataset
+from fl_simulation import FederationConfig, output_path, run_many
+from model_and_data import DATASETS, default_clients, load_federated_dataset
 from plotting import save
 
 INTERVALS: list[int | None] = [1, 2, 5, 10, 20, None]
@@ -25,14 +25,16 @@ INTERVALS: list[int | None] = [1, 2, 5, 10, 20, None]
 
 def parse_args():
     parser = argparse.ArgumentParser(description="AQ-PQFL key-rotation sweep")
-    parser.add_argument("--dataset", default="mnist", choices=["mnist", "synthetic"])
+    parser.add_argument("--dataset", default="mnist", choices=DATASETS)
     parser.add_argument("--alpha", type=float, default=0.5)
     parser.add_argument("--rounds", type=int, default=20)
-    parser.add_argument("--clients", type=int, default=8)
+    parser.add_argument("--clients", type=int, default=None, help="Honest clients (default: 8, or 9 for nbaiot)")
     parser.add_argument("--downlink", choices=["float32", "int8"], default="int8")
     parser.add_argument("--train-samples", type=int, default=None, help="MNIST subset size (default: all 60,000)")
     parser.add_argument("--workers", type=int, default=None)
-    return parser.parse_args()
+    args = parser.parse_args()
+    args.clients = args.clients or default_clients(args.dataset)
+    return args
 
 
 def main():
@@ -60,7 +62,7 @@ def main():
             "extra_kb": extra / 1024, "extra_pct": 100 * extra / static,
         })
 
-    with open("rotation_sweep.csv", "w", newline="") as f:
+    with open(output_path(args.dataset, "rotation_sweep.csv"), "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(
             ["K", "Rounds Exposed per Key", "Handshakes", "Rekey Cost vs Static (KB)", "Rekey Cost vs Static (%)"]
@@ -87,8 +89,8 @@ def main():
     ax.set_ylabel("Extra traffic vs. never rotating (KB)")
     ax.set_title(f"Cost of rekeying: {args.dataset.upper()}, {args.clients} clients, {args.rounds} rounds, {args.downlink} downlink")
     ax.grid(True, axis="y", alpha=0.3)
-    save(fig, "rotation_sweep.png")
-    print("Saved rotation_sweep.csv and rotation_sweep.png")
+    save(fig, output_path(args.dataset, "rotation_sweep.png"))
+    print("Saved " + ", ".join(output_path(args.dataset, n) for n in ("rotation_sweep.csv", "rotation_sweep.png")))
 
 
 if __name__ == "__main__":

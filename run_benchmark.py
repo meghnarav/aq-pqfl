@@ -18,8 +18,8 @@ import numpy as np
 
 from accounting import ACCOUNTING_CSV_COLUMNS
 from fl_protocol import CLASSICAL, POST_QUANTUM
-from fl_simulation import FederationConfig, mean_ledger, mean_sd, parse_seeds, run_many
-from model_and_data import load_federated_dataset, print_distribution_summary
+from fl_simulation import FederationConfig, mean_ledger, mean_sd, output_path, parse_seeds, run_many
+from model_and_data import DATASETS, default_clients, load_federated_dataset, print_distribution_summary
 from plotting import save, stacked_bytes
 
 FLOAT32 = {"top_k_ratio": 1.0, "quantize_int8": False}
@@ -39,14 +39,16 @@ MODES = [
 
 def parse_args():
     parser = argparse.ArgumentParser(description="AQ-PQFL byte-budget benchmark")
-    parser.add_argument("--dataset", default="mnist", choices=["mnist", "synthetic"])
+    parser.add_argument("--dataset", default="mnist", choices=DATASETS)
     parser.add_argument("--alpha", type=float, default=0.5)
     parser.add_argument("--rounds", type=int, default=15)
-    parser.add_argument("--clients", type=int, default=8)
+    parser.add_argument("--clients", type=int, default=None, help="Honest clients (default: 8, or 9 for nbaiot)")
     parser.add_argument("--seeds", default="42,123,2026,1,2,3,4,5,6,7", help="Comma-separated seeds")
     parser.add_argument("--train-samples", type=int, default=None, help="MNIST subset size (default: all 60,000)")
     parser.add_argument("--workers", type=int, default=None, help="Parallel processes (default: CPU count - 2)")
-    return parser.parse_args()
+    args = parser.parse_args()
+    args.clients = args.clients or default_clients(args.dataset)
+    return args
 
 
 def main():
@@ -57,7 +59,7 @@ def main():
         max_train_samples=args.train_samples,
     )
     print_distribution_summary(
-        preview["name"], args.alpha, preview["counts"], preview["stats"], preview["test_samples"]
+        preview["name"], preview["split"], preview["counts"], preview["stats"], preview["test_samples"]
     )
 
     configs = [
@@ -79,24 +81,36 @@ def main():
         diff_mean, diff_sd = mean_sd(final - baseline)
         rows.append({
             "label": label, "short": short, "color": color, "runs": runs, "acc": mean_sd(final),
+            "f1": mean_sd([r["macro_f1"][-1] for r in runs])[0],
             "diff": diff_mean, "diff_se": diff_sd / len(seeds) ** 0.5,
             "ledger": mean_ledger(runs), "frames": round(np.mean([r["frames"] for r in runs])),
             "clipped": sum(sum(r["clipped"]) for r in runs),
         })
 
-    with open("benchmark_summary.csv", "w", newline="") as f:
+    with open(output_path(args.dataset, "benchmark_summary.csv"), "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(
             ["Configuration", "Seeds", "Accuracy Mean (%)", "Accuracy SD (%)",
-             "Paired Diff vs First Row (pp)", "Paired Diff SE (pp)"]
+             "Macro-F1 Mean (%)", "Paired Diff vs First Row (pp)", "Paired Diff SE (pp)"]
             + ACCOUNTING_CSV_COLUMNS + ["127B Frames (min)", "Clipped Updates"]
         )
         for r in rows:
             writer.writerow(
                 [r["label"], len(seeds), round(r["acc"][0], 2), round(r["acc"][1], 2),
-                 round(r["diff"], 2), round(r["diff_se"], 2)]
+                 round(r["f1"], 2), round(r["diff"], 2), round(r["diff_se"], 2)]
                 + r["ledger"].as_kb_row() + [r["frames"], r["clipped"]]
             )
+
+    # Share of each class recognized, pooled over seeds.
+    recalls = []
+    for r in rows:
+        confusion = sum(run["confusion"] for run in r["runs"])
+        recalls.append(100.0 * np.diag(confusion) / confusion.sum(axis=1))
+    with open(output_path(args.dataset, "class_recall.csv"), "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["Class"] + [r["label"] for r in rows])
+        for name, values in zip(preview["class_names"], np.transpose(recalls), strict=True):
+            writer.writerow([name] + [round(v, 2) for v in values])
 
     print(f"\n{'Configuration':<44} | {'Acc mean±SD':>12} | {'Paired diff±SE':>14} | {'Total KB':>9} | {'Clipped':>7}")
     for r in rows:
@@ -119,9 +133,9 @@ def main():
     axes[0].grid(True, alpha=0.3)
     axes[0].legend(loc="lower right", fontsize=8)
     stacked_bytes(axes[1], [r["short"] for r in rows], [r["ledger"] for r in rows], "Traffic (uplink / downlink encoding)")
-    fig.suptitle(f"{args.dataset.upper()}, α={args.alpha}, {args.clients} clients, {args.rounds} rounds")
-    save(fig, "benchmark_results.png")
-    print("Saved benchmark_summary.csv and benchmark_results.png")
+    fig.suptitle(f"{args.dataset.upper()}, {preview['split']}, {args.clients} clients, {args.rounds} rounds")
+    save(fig, output_path(args.dataset, "benchmark_results.png"))
+    print("Saved " + ", ".join(output_path(args.dataset, n) for n in ("benchmark_summary.csv", "class_recall.csv", "benchmark_results.png")))
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
-Configuration,Seeds,Accuracy Mean (%),Accuracy SD (%),Paired Diff vs First Row (pp),Paired Diff SE (pp),Uplink Payload (KB),Downlink Model (KB),Key Exchange (KB),Signatures (KB),Header + AEAD (KB),Total Wire Data (KB),127B Frames (min),Clipped Updates
-"Classical K=5, Float32 up, Float32 down",10,94.89,0.81,0.0,0.0,19531.39,22865.61,1.5,16.5,13.36,42428.36,426060,0
-"Post-quantum K=5, Float32 up, Float32 down",10,94.89,0.81,0.0,0.0,19531.39,22865.61,53.25,853.1,13.36,43316.71,434984,0
-"Post-quantum K=1, Float32 up, Float32 down",10,94.89,0.81,0.0,0.0,19531.39,22865.61,266.25,1163.32,13.36,43839.93,440235,0
-"AQ-PQFL K=5, Top-K+INT8 up, Float32 down",10,94.49,0.78,-0.4,0.06,1569.98,22823.07,53.25,853.1,13.36,25312.76,254242,0
-"Classical K=5, Top-K+INT8 up, INT8 down",10,94.46,0.82,-0.43,0.06,1569.77,4281.0,1.5,16.5,13.36,5882.14,59171,0
-"AQ-PQFL K=5, Top-K+INT8 up, INT8 down",10,94.46,0.82,-0.43,0.06,1569.77,4281.0,53.25,853.1,13.36,6770.49,68089,0
+Configuration,Seeds,Accuracy Mean (%),Accuracy SD (%),Macro-F1 Mean (%),Paired Diff vs First Row (pp),Paired Diff SE (pp),Uplink Payload (KB),Downlink Model (KB),Key Exchange (KB),Signatures (KB),Header + AEAD (KB),Total Wire Data (KB),127B Frames (min),Clipped Updates
+"Classical K=5, Float32 up, Float32 down",10,94.89,0.81,94.8,0.0,0.0,19531.39,22865.61,1.5,16.5,13.36,42428.36,426060,0
+"Post-quantum K=5, Float32 up, Float32 down",10,94.89,0.81,94.8,0.0,0.0,19531.39,22865.61,53.25,853.1,13.36,43316.71,434984,0
+"Post-quantum K=1, Float32 up, Float32 down",10,94.89,0.81,94.8,0.0,0.0,19531.39,22865.61,266.25,1163.32,13.36,43839.93,440235,0
+"AQ-PQFL K=5, Top-K+INT8 up, Float32 down",10,94.49,0.78,94.39,-0.4,0.06,1569.98,22823.07,53.25,853.1,13.36,25312.76,254242,0
+"Classical K=5, Top-K+INT8 up, INT8 down",10,94.46,0.82,94.36,-0.43,0.06,1569.77,4281.0,1.5,16.5,13.36,5882.14,59171,0
+"AQ-PQFL K=5, Top-K+INT8 up, INT8 down",10,94.46,0.82,94.36,-0.43,0.06,1569.77,4281.0,53.25,853.1,13.36,6770.49,68089,0

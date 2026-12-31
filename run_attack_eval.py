@@ -18,8 +18,8 @@ import numpy as np
 
 from accounting import ACCOUNTING_CSV_COLUMNS
 from fl_protocol import CLASSICAL, POST_QUANTUM, UNAUTHENTICATED
-from fl_simulation import FederationConfig, mean_ledger, mean_sd, parse_seeds, run_many
-from model_and_data import load_federated_dataset
+from fl_simulation import FederationConfig, mean_ledger, mean_sd, output_path, parse_seeds, run_many
+from model_and_data import DATASETS, default_clients, load_federated_dataset
 from plotting import save, stacked_bytes
 
 SUITES = [
@@ -32,15 +32,17 @@ SUITES = [
 def parse_args():
     parser = argparse.ArgumentParser(description="AQ-PQFL impersonation attack evaluation")
     parser.add_argument("--mode", default="both", choices=["normal", "attack", "both"])
-    parser.add_argument("--dataset", default="mnist", choices=["mnist", "synthetic"])
+    parser.add_argument("--dataset", default="mnist", choices=DATASETS)
     parser.add_argument("--alpha", type=float, default=0.5)
     parser.add_argument("--rounds", type=int, default=15)
-    parser.add_argument("--clients", type=int, default=8)
+    parser.add_argument("--clients", type=int, default=None, help="Honest clients (default: 8, or 9 for nbaiot)")
     parser.add_argument("--seeds", default="42,123,2026")
     parser.add_argument("--attack-scale", type=float, default=5.0)
     parser.add_argument("--train-samples", type=int, default=None, help="MNIST subset size (default: all 60,000)")
     parser.add_argument("--workers", type=int, default=None)
-    return parser.parse_args()
+    args = parser.parse_args()
+    args.clients = args.clients or default_clients(args.dataset)
+    return args
 
 
 def main():
@@ -72,7 +74,7 @@ def main():
             "clipped": sum(sum(r["clipped"]) for r in runs),
         })
 
-    with open("attack_comparison.csv", "w", newline="") as f:
+    with open(output_path(args.dataset, "attack_comparison.csv"), "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(
             ["Scenario", "Suite", "Seeds", "Accuracy Mean (%)", "Accuracy SD (%)",
@@ -107,8 +109,8 @@ def main():
     axes[0].legend(loc="lower right", fontsize=8)
     stacked_bytes(axes[1], [f"{r['short']}\n{r['scenario']}" for r in rows], [r["ledger"] for r in rows], "Traffic, including forged updates")
     fig.suptitle(f"Unregistered attacker sending -{args.attack_scale:g}x updates: {args.dataset.upper()}, {args.clients} honest clients")
-    save(fig, "attack_comparison.png")
-    print("Saved attack_comparison.csv and attack_comparison.png")
+    save(fig, output_path(args.dataset, "attack_comparison.png"))
+    print("Saved " + ", ".join(output_path(args.dataset, n) for n in ("attack_comparison.csv", "attack_comparison.png")))
 
 
 if __name__ == "__main__":

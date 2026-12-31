@@ -32,8 +32,8 @@ from fl_protocol import (
     client_round,
     provision_client_identities,
 )
-from fl_simulation import evaluate_global, shuffle_seed, train_local_client
-from model_and_data import load_federated_dataset
+from fl_simulation import evaluate_global, output_path, shuffle_seed, train_local_client
+from model_and_data import DATASETS, load_federated_dataset
 from pqc_crypto import RUN_ID_BYTES, Signer
 
 
@@ -272,7 +272,7 @@ def run_flower(
 
 def parse_args():
     parser = argparse.ArgumentParser(description="AQ-PQFL Flower Simulation (Hardened)")
-    parser.add_argument("--dataset", type=str, default="mnist", choices=["mnist", "synthetic"])
+    parser.add_argument("--dataset", type=str, default="mnist", choices=DATASETS)
     parser.add_argument("--alpha", type=float, default=0.5)
     parser.add_argument("--rounds", type=int, default=8)
     parser.add_argument("--clients", type=int, default=6)
@@ -293,6 +293,7 @@ def main():
     args = parse_args()
     run_flower(
         dataset=args.dataset,
+        output_csv=output_path(args.dataset, "flower_summary.csv"),
         alpha=args.alpha,
         num_clients=args.clients,
         num_rounds=args.rounds,

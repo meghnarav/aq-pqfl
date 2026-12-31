@@ -34,6 +34,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     LD_LIBRARY_PATH=/usr/local/lib
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    libarchive-tools \
     libssl3 \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
