@@ -47,6 +47,11 @@ class FederationConfig:
     # An extra participant without a registered key submits `-attack_scale` times the mean
     # honest update every round.
     attack_scale: float | None = None
+    # Extra registered clients that sign and encrypt poisoned updates with their own keys.
+    insiders: int = 0
+    insider_attack: str = "large_flip"
+    aggregator: str = "mean"
+    assumed_malicious: int = 1
 
 
 def shuffle_seed(seed: int, client: int, server_round: int) -> int:
@@ -75,6 +80,24 @@ def train_local_client(global_model, loader, epochs: int = 1, lr: float = 0.05, 
     return {k: local_state[k] - global_state[k] for k in global_state}
 
 
+def insider_update(honest: list[dict], attack: str) -> dict:
+    """
+    Poisoned update from an attacker that sees every honest update of the round:
+      - `large_flip`: -5x the honest mean. Loud, and limited by L2 clipping.
+      - `small_flip`: -0.5x the honest mean. No larger than an honest update, so clipping
+        does not touch it (inner product manipulation, Xie et al. 2019).
+      - `alie`: honest mean - 1.5 standard deviations per coordinate, which stays within the
+        honest spread ("A Little Is Enough", Baruch et al. 2019).
+    """
+    stacked = {k: torch.stack([d[k] for d in honest]).to(torch.float32) for k in honest[0]}
+    if attack in ("large_flip", "small_flip"):
+        scale = 5.0 if attack == "large_flip" else 0.5
+        return {k: -scale * v.mean(dim=0) for k, v in stacked.items()}
+    if attack == "alie":
+        return {k: v.mean(dim=0) - 1.5 * v.std(dim=0, correction=0) for k, v in stacked.items()}
+    raise ValueError(f"Unknown insider attack: {attack}")
+
+
 def evaluate_global(model, test_loader) -> float:
     model.eval()
     correct, total = 0, 0
@@ -89,6 +112,8 @@ def run_federation(cfg: FederationConfig, on_replies: Callable[[int, dict], None
     """
     Runs one experiment. Returns per-round lists (`accuracy`, `verified`, `rejected`,
     `handshakes`, `clipped`), all accepted `update_norms`, the total `ledger`, and `frames`.
+    `krum_choices` lists the client Krum chose each round, `insider_selected` counts how
+    often that was an insider, and `skipped_rounds` counts rounds with too few updates to aggregate safely.
     `on_replies(round, replies)` sees each round's client messages exactly as sent.
     """
     torch.manual_seed(cfg.seed)
@@ -103,14 +128,15 @@ def run_federation(cfg: FederationConfig, on_replies: Callable[[int, dict], None
 
     authenticated = cfg.suite.sig_alg is not None
     registry, secret_keys = (
-        provision_client_identities(cfg.num_clients, cfg.suite.sig_alg) if authenticated else ({}, {})
+        provision_client_identities(cfg.num_clients + cfg.insiders, cfg.suite.sig_alg) if authenticated else ({}, {})
     )
     signer = Signer(cfg.suite.sig_alg) if authenticated else None
     run_id = os.urandom(RUN_ID_BYTES)
     server = ProtocolServer(
         trusted_registry=registry, signer=signer, run_id=run_id, suite=cfg.suite,
         rotation_interval=cfg.rotation_interval, max_update_norm=cfg.max_update_norm,
-        downlink_mode=cfg.downlink_mode,
+        downlink_mode=cfg.downlink_mode, aggregator=cfg.aggregator,
+        assumed_malicious=cfg.assumed_malicious,
     )
     states = {cid: RecordDict() for cid in range(cfg.num_clients)}
 
@@ -124,6 +150,9 @@ def run_federation(cfg: FederationConfig, on_replies: Callable[[int, dict], None
         )
 
     participants = [f"p{cid}" for cid in states]
+    insider_states = {cfg.num_clients + i: RecordDict() for i in range(cfg.insiders)}
+    insider_ids = {f"client-{cid}" for cid in insider_states}
+    participants += [f"p{cid}" for cid in insider_states]
     if cfg.attack_scale is not None:
         participants.append("rogue")
         rogue_state = RecordDict()
@@ -132,6 +161,7 @@ def run_federation(cfg: FederationConfig, on_replies: Callable[[int, dict], None
         rogue_id = "client-0" if authenticated else "rogue"
 
     history: dict = {k: [] for k in ("accuracy", "verified", "rejected", "handshakes", "clipped", "update_norms")}
+    history["krum_choices"] = []
     total, frames = ByteLedger(), 0
     for rnd in range(1, cfg.num_rounds + 1):
         sent = server.open_round(rnd, weights, participants)
@@ -150,6 +180,11 @@ def run_federation(cfg: FederationConfig, on_replies: Callable[[int, dict], None
                 sent[f"p{cid}"], state=states[cid], client_id=f"client-{cid}", target_id=f"p{cid}",
                 secret_key=secret_keys.get(cid), train_fn=train_fn,
             )
+        for cid, state in insider_states.items():
+            replies[f"p{cid}"] = submit(
+                sent[f"p{cid}"], state=state, client_id=f"client-{cid}", target_id=f"p{cid}",
+                secret_key=secret_keys.get(cid), train_fn=lambda _: insider_update(honest, cfg.insider_attack),
+            )
         if cfg.attack_scale is not None:
             poison = {k: -cfg.attack_scale * sum(d[k] for d in honest) / len(honest) for k in weights}
             # The rogue replies first, so rejecting it cannot depend on an earlier honest update.
@@ -162,6 +197,8 @@ def run_federation(cfg: FederationConfig, on_replies: Callable[[int, dict], None
             on_replies(rnd, replies)
         deltas, agg_weights, stats = server.close_round(replies)
         weights = server.apply_updates(weights, deltas, agg_weights)
+        if server.krum_selected is not None:
+            history["krum_choices"].append(stats["verified_cids"][server.krum_selected])
         model.load_state_dict(weights)
 
         history["accuracy"].append(round(evaluate_global(model, data["test_loader"]), 2))
@@ -173,6 +210,8 @@ def run_federation(cfg: FederationConfig, on_replies: Callable[[int, dict], None
 
     history["ledger"] = total
     history["frames"] = frames
+    history["skipped_rounds"] = server.skipped_rounds
+    history["insider_selected"] = sum(c in insider_ids for c in history["krum_choices"])
     return history
 
 

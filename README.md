@@ -78,9 +78,31 @@ An extra participant without a registered key submits −5× the mean honest upd
 | attack | Classical (X25519 + Ed25519) | 94.00 ± 0.91 | 45/45 | 27,498 |
 | attack | Post-quantum (ML-KEM-768 + ML-DSA-65) | 94.00 ± 0.91 | 45/45 | 28,562 |
 
-Without signatures the attacker costs 3.2 points of accuracy, with L2 clipping active. Classical signatures stop this attacker as well as post-quantum ones do. What `ML-DSA-65` adds is resistance to forgery by a quantum computer, which this experiment cannot show. A registered client that turns malicious is also not covered (see [Limitations](#limitations)).
+Without signatures the attacker costs 3.2 points of accuracy, with L2 clipping active. Classical signatures stop this attacker as well as post-quantum ones do. What `ML-DSA-65` adds is resistance to forgery by a quantum computer, which this experiment cannot show. Section 5 covers a registered client that turns malicious.
 
-## 5. Constrained transport
+## 5. Malicious insider
+
+Here 1 or 2 extra clients are registered, so their signatures are valid and all their updates pass every protocol check. They see all honest updates each round and send a poisoned one. The server uses FedAvg, trimmed mean, or Krum after the same L2 clipping, and is told the true number of insiders, which is the best case for the defenses. Final accuracy (%), mean ± SD over 3 seeds, 8 honest clients. "Compressed" is Top-K+INT8, otherwise Float32.
+
+![Malicious insider](robustness_results.png)
+
+| Insiders | Attack | FedAvg | Trimmed mean | Krum | FedAvg, compressed | Trimmed mean, compressed | Krum, compressed |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 (tolerates 1) | None | 94.51 ± 1.03 | 94.02 ± 1.60 | 74.55 ± 3.21 | 94.00 ± 0.91 | 92.66 ± 1.73 | 71.53 ± 0.76 |
+| 1 | Large flip (−5× mean) | 89.77 ± 2.81 | 92.30 ± 2.30 | 79.47 ± 10.77 | 90.73 ± 1.40 | 91.29 ± 2.41 | 69.56 ± 1.21 |
+| 1 | Small flip (−0.5× mean) | 94.07 ± 1.06 | 93.31 ± 1.74 | 71.81 ± 5.61 | 93.47 ± 1.10 | 91.81 ± 2.10 | 69.56 ± 1.21 |
+| 1 | A Little Is Enough | 94.38 ± 0.90 | 94.03 ± 1.28 | 79.47 ± 10.77 | 93.74 ± 1.24 | 93.00 ± 1.69 | 70.81 ± 1.13 |
+| 0 (tolerates 2) | None | 94.51 ± 1.03 | 93.29 ± 2.15 | 73.28 ± 4.51 | 94.00 ± 0.91 | 90.98 ± 2.89 | 70.27 ± 1.86 |
+| 2 | Large flip (−5× mean) | 76.02 ± 2.15 | 87.13 ± 2.73 | 79.47 ± 10.77 | 66.91 ± 5.16 | 87.07 ± 3.14 | 69.56 ± 1.21 |
+| 2 | Small flip (−0.5× mean) | 93.46 ± 1.37 | 90.51 ± 3.73 | 71.81 ± 5.61 | 92.78 ± 1.15 | 88.80 ± 3.70 | 69.56 ± 1.21 |
+| 2 | A Little Is Enough | 93.94 ± 1.01 | 92.99 ± 1.31 | 79.47 ± 10.77 | 93.59 ± 1.33 | 91.84 ± 2.34 | 70.81 ± 1.13 |
+
+- **Neither defense is good enough to be the default.** Trimmed mean clearly helps only against 2 insiders sending large flips: 87.1% against 76.0% for FedAvg, or 87.1% against 66.9% with compression. Without an attack, and against the two subtler attacks, its mean accuracy is below FedAvg's.
+- **Compression makes trimmed mean more expensive.** With no attack it costs 0.5 points (tolerating 1) and 1.2 (tolerating 2) on Float32 updates, but 1.3 and 3.0 on compressed ones. A likely cause is that Top-K zeroes 80% of each update, so the few clients that do send a value look like outliers.
+- **Krum never chose an insider, but loses 15 to 24 points anyway.** It keeps one update per round, and with non-IID data the same client wins at least 91% of rounds on average, so the model mostly learns that client's data.
+- **These attacks only try to lower accuracy.** Krum always picks an insider that sends the honest average, so an attacker hiding a targeted backdoor in a near-average update may do better. That is not tested here.
+
+## 6. Constrained transport
 
 Real round-1 client messages (packet, signature, and key-exchange ciphertext) from 4 clients, sent in 102-byte chunks over loopback CoAP/UDP and checked by SHA-256 after reassembly.
 
@@ -96,7 +118,7 @@ The post-quantum suite sends 33% more uplink than the classical suite with the s
 
 Loopback has no loss or radio airtime, so latency reflects message count and local processing, and it varies between runs. A 102-byte chunk becomes a 127-byte CoAP message. With IPv6 and UDP headers it no longer fits one 127-byte 802.15.4 frame unless 6LoWPAN compresses or fragments it.
 
-## 6. Flower integration
+## 7. Flower integration
 
 [run_flower_sim.py](run_flower_sim.py) runs the protocol through Flower's `ServerApp` and `ClientApp` (6 clients, 8 rounds, seed 42):
 
@@ -119,15 +141,15 @@ The ledger totals 10,130.74 KB and Flower's own protobuf messages 10,146.93 KB, 
 - **Freshness:** the server accepts only its current round, model, and key epoch, and one update per client per round. Clients refuse broadcasts that are not newer than the last one they accepted.
 - **Recovery:** a client that drops out or is rejected gets a new key and the full model next round. Try `python run_flower_sim.py --drop 0:6`.
 - **Strict decoding:** no `pickle`. Every payload is checked against the model's layer names and shapes before memory is allocated, and decompression is bounded.
-- **Aggregation:** L2 clipping (`max_norm=5.0`), then equal weights, because the server cannot verify a client's claimed sample count.
+- **Aggregation:** L2 clipping (`max_norm=5.0`), then equal weights by default, because the server cannot verify a client's claimed sample count.
 
 ## Limitations
 
-- **Malicious registered clients:** clipping bounds an update's size, not its direction, and 5.0 is loose compared with typical honest updates. Robust aggregation such as Krum or trimmed mean is not implemented.
+- **Malicious registered clients:** signatures do not stop them, and neither trimmed mean nor Krum is a satisfactory defense here (section 5). FedAvg stays the default. Targeted backdoors are not tested, and the attackers use the same compression as honest clients.
 - **Server trust:** the server sees each client's update in plaintext. There is no secure aggregation or differential privacy.
 - **Simulation only:** there are no measurements on microcontrollers, real radios, or lossy links. The `127B Frames (min)` column in the CSV files is a lower bound calculated from byte counts.
 - **MNIST only:** one small image dataset and one small model, not IoT traffic.
-- **Small samples:** the ablation and attack tables use 3 seeds and the rotation sweep uses 1. A seed changes the data split as well as the training.
+- **Small samples:** the ablation, attack, and insider tables use 3 seeds and the rotation sweep uses 1. A seed changes the data split as well as the training.
 
 ## Project structure
 
@@ -138,7 +160,7 @@ The ledger totals 10,130.74 KB and Flower's own protobuf messages 10,146.93 KB, 
 - `accounting.py`: `ByteLedger`, which counts traffic by component.
 - `model_and_data.py`: models, datasets, and the non-IID split.
 - `plotting.py`: shared chart helpers.
-- `run_benchmark.py`, `run_ablation.py`, `run_rotation_sweep.py`, `run_attack_eval.py`, `run_transport_eval.py`, `run_flower_sim.py`: the experiments in sections 1 to 6.
+- `run_benchmark.py`, `run_ablation.py`, `run_rotation_sweep.py`, `run_attack_eval.py`, `run_robustness_eval.py`, `run_transport_eval.py`, `run_flower_sim.py`: the experiments in sections 1 to 7.
 - `tests/test_security.py`: unit tests. `tests/test_flower_live.py`: live Flower runs, slower. [CI](.github/workflows/tests.yml) runs both in the Docker image on every pull request.
 
 ## Quickstart
@@ -153,6 +175,7 @@ python run_benchmark.py        # 60 runs in parallel, about 3 minutes on 10 core
 python run_ablation.py
 python run_rotation_sweep.py
 python run_attack_eval.py
+python run_robustness_eval.py  # 138 runs, about 6 minutes on 10 cores
 python run_transport_eval.py
 python run_flower_sim.py
 ```

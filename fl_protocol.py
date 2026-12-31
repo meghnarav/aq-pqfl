@@ -8,7 +8,8 @@ Protocol rules enforced here:
   - A client that fails, is rejected, or loses its session gets a fresh signed
     key-exchange key and the full model next round.
   - One accepted update per `client_id` per `round`, with identity taken from the
-    verified signature, then L2 clipping and uniform-weight FedAvg.
+    verified signature, then L2 clipping and uniform-weight FedAvg (default), trimmed
+    mean, or Krum.
 
 Byte accounting covers the model, updates, keys, signatures, and packet framing in both
 directions. Downlink is counted when sent and uplink when received, including rejected
@@ -51,6 +52,7 @@ KEM_ALG = "ML-KEM-768"
 SIG_ALG = "ML-DSA-65"
 ROTATION_INTERVAL = 5
 DEFAULT_MAX_UPDATE_NORM = 5.0
+AGGREGATORS = ("mean", "trimmed_mean", "krum")
 SESSION_RECORD_KEY = "aqpqfl_session"
 FRESHNESS_RECORD_KEY = "aqpqfl_last_broadcast"
 MODEL_RECORD_KEY = "aqpqfl_model"
@@ -421,6 +423,38 @@ def verify_and_aggregate_round(
     return [a[2] for a in accepted], weights, stats
 
 
+def min_updates(aggregator: str, assumed_malicious: int) -> int:
+    """Fewest updates for which the rule's guarantee against `assumed_malicious` clients holds."""
+    return {"mean": 1, "trimmed_mean": 2 * assumed_malicious + 1, "krum": 2 * assumed_malicious + 3}[aggregator]
+
+
+def robust_aggregate(
+    deltas: list[dict], aggregator: str, assumed_malicious: int
+) -> tuple[dict[str, torch.Tensor], int | None]:
+    """
+    Combines updates with a rule that tolerates `assumed_malicious` (f) bad ones. Returns
+    the change and, for Krum, the index of the update it chose.
+
+    - `trimmed_mean`: per coordinate, drops the f largest and f smallest values, then averages.
+    - `krum`: uses the single update closest to its n - f - 2 nearest others (squared L2).
+    """
+    n, f = len(deltas), assumed_malicious
+    if n < min_updates(aggregator, f):
+        raise ValueError(f"{aggregator} with f={f} needs {min_updates(aggregator, f)} updates, got {n}")
+    if aggregator == "trimmed_mean":
+        return {
+            k: torch.stack([d[k] for d in deltas]).sort(dim=0).values[f:n - f].mean(dim=0) for k in deltas[0]
+        }, None
+    if aggregator == "krum":
+        flat = torch.stack([torch.cat([d[k].reshape(-1) for k in d]) for d in deltas]).to(torch.float64)
+        distances = torch.stack([(flat - row).square().sum(dim=1) for row in flat])
+        distances.fill_diagonal_(math.inf)
+        scores = distances.sort(dim=1).values[:, :n - f - 2].sum(dim=1)
+        selected = int(scores.argmin())
+        return deltas[selected], selected
+    raise ValueError(f"Not a robust aggregator: {aggregator}")
+
+
 class ProtocolServer:
     """
     Server-side protocol state. The Flower app and the in-process simulator both use it,
@@ -432,6 +466,10 @@ class ProtocolServer:
 
     With `downlink_mode="int8"`, clients that delivered a verified update last round get
     the INT8-quantized model change. Everyone else gets the full model.
+
+    `aggregator` other than "mean" tolerates up to `assumed_malicious` bad clients. A round
+    with too few updates for that guarantee leaves the model unchanged and is counted in
+    `skipped_rounds`, because averaging instead would let an attacker switch the defense off.
     """
 
     def __init__(
@@ -444,7 +482,13 @@ class ProtocolServer:
         max_update_norm: float = DEFAULT_MAX_UPDATE_NORM,
         suite: Suite = POST_QUANTUM,
         downlink_mode: str = "float32",
+        aggregator: str = "mean",
+        assumed_malicious: int = 1,
     ):
+        if aggregator not in AGGREGATORS:
+            raise ValueError(f"Unsupported aggregator: {aggregator}")
+        if aggregator != "mean" and assumed_malicious < 1:
+            raise ValueError(f"assumed_malicious must be >= 1 for {aggregator}, got {assumed_malicious}")
         if rotation_interval is not None and rotation_interval < 1:
             raise ValueError(f"rotation_interval must be >= 1 or None, got {rotation_interval}")
         if downlink_mode not in ("float32", "int8"):
@@ -458,6 +502,10 @@ class ProtocolServer:
         self.max_update_norm = max_update_norm
         self.suite = suite
         self.downlink_mode = downlink_mode
+        self.aggregator = aggregator
+        self.assumed_malicious = assumed_malicious
+        self.skipped_rounds = 0
+        self.krum_selected: int | None = None  # index into the last round's accepted updates
         self.server_round = 0
         self.key_epoch = 0
         self.model_hash = b""
@@ -557,12 +605,19 @@ class ProtocolServer:
         self, weights: dict[str, torch.Tensor], deltas: list[dict], agg_weights: list[float]
     ) -> dict[str, torch.Tensor]:
         """
-        FedAvg step. Pass the result to the next `open_round` unchanged. In INT8 mode the
+        Aggregation step. Pass the result to the next `open_round` unchanged. In INT8 mode the
         server applies the same quantized change it will send, so clients cannot drift from it.
         """
+        self.krum_selected = None
         if not deltas:
             return weights
-        change = {k: sum(w * d[k] for w, d in zip(agg_weights, deltas)) for k in weights}
+        if self.aggregator == "mean":
+            change = {k: sum(w * d[k] for w, d in zip(agg_weights, deltas)) for k in weights}
+        elif len(deltas) < min_updates(self.aggregator, self.assumed_malicious):
+            self.skipped_rounds += 1
+            return weights
+        else:
+            change, self.krum_selected = robust_aggregate(deltas, self.aggregator, self.assumed_malicious)
         if self.downlink_mode == "int8":
             blob = compress_gradients(change, top_k_ratio=1.0, quantize_int8=True)
             change = decompress_gradients(blob, expected_shapes=self.expected_shapes)

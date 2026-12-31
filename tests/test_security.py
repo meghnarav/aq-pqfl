@@ -6,7 +6,8 @@ Security and protocol regression tests:
   3. The round protocol shared by Flower and the benchmarks (`fl_protocol.py`): trusted
      public-key registry, key epochs, dropout recovery, INT8 downlink, and byte accounting.
   4. Reproducible in-process training runs (`fl_simulation.py`).
-  5. Transport results are kept per transport (`run_transport_eval.py`).
+  5. Robust aggregation against registered clients that turn malicious.
+  6. Transport results are kept per transport (`run_transport_eval.py`).
 """
 
 import ast
@@ -872,6 +873,85 @@ class TestRealByteAccounting(unittest.TestCase):
     def test_dropped_client_downlink_is_still_counted(self):
         full = _Federation().round(1)[2]["ledger"].downlink_model_bytes
         self.assertEqual(_Federation().round(1, drop={0})[2]["ledger"].downlink_model_bytes, full)
+
+
+class TestRobustAggregation(unittest.TestCase):
+    CFG = fl_simulation.FederationConfig(dataset="synthetic", num_clients=6, num_rounds=2, insiders=1)
+
+    @staticmethod
+    def _deltas(*values):
+        return [{"w": torch.tensor(v, dtype=torch.float32)} for v in values]
+
+    def _server(self, **kwargs):
+        return fl_protocol.ProtocolServer(
+            trusted_registry={}, signer=None, run_id=RUN_ID, suite=fl_protocol.UNAUTHENTICATED, **kwargs
+        )
+
+    def test_trimmed_mean_drops_extremes_per_coordinate(self):
+        deltas = self._deltas([1.0, -90.0], [2.0, 1.0], [3.0, 2.0], [100.0, 3.0])
+        change, selected = fl_protocol.robust_aggregate(deltas, "trimmed_mean", 1)
+        self.assertEqual(change["w"].tolist(), [2.5, 1.5])
+        self.assertIsNone(selected)
+
+    def test_krum_returns_one_central_update_unchanged(self):
+        deltas = self._deltas([9.0, 9.0], [1.0, 1.0], [1.1, 1.0], [1.0, 1.2], [0.7, 1.0])
+        change, selected = fl_protocol.robust_aggregate(deltas, "krum", 1)
+        # Reference scores: sum of the n - f - 2 = 2 smallest squared distances to other updates.
+        pts = np.array([d["w"].tolist() for d in deltas])
+        dist = ((pts[:, None] - pts[None]) ** 2).sum(-1)
+        scores = [np.sort(np.delete(row, i))[:2].sum() for i, row in enumerate(dist)]
+        self.assertEqual(selected, int(np.argmin(scores)))
+        self.assertTrue(torch.equal(change["w"], deltas[selected]["w"]))
+
+    def test_krum_distance_spans_all_layers(self):
+        deltas = [{"a": torch.zeros(2), "b": torch.full((2,), v)} for v in (50.0, 0.0, 0.1, 0.2, 0.3)]
+        self.assertNotEqual(fl_protocol.robust_aggregate(deltas, "krum", 1)[1], 0)
+
+    def test_too_few_updates_skips_the_round_instead_of_averaging(self):
+        weights = {"w": torch.zeros(1)}
+        for aggregator, needed in (("trimmed_mean", 3), ("krum", 5)):
+            with self.subTest(aggregator=aggregator):
+                server = self._server(aggregator=aggregator, assumed_malicious=1)
+                few = self._deltas(*[[1.0]] * (needed - 1))
+                self.assertTrue(torch.equal(server.apply_updates(weights, few, [])["w"], weights["w"]))
+                self.assertEqual(server.skipped_rounds, 1)
+                enough = self._deltas(*[[1.0]] * needed)
+                self.assertEqual(server.apply_updates(weights, enough, [])["w"].tolist(), [1.0])
+                self.assertEqual(server.skipped_rounds, 1)
+
+    def test_invalid_settings_are_refused(self):
+        for kwargs in ({"aggregator": "median"}, {"aggregator": "krum", "assumed_malicious": 0}):
+            with self.subTest(**kwargs), self.assertRaises(ValueError):
+                self._server(**kwargs)
+
+    def test_insider_passes_every_protocol_check(self):
+        r = fl_simulation.run_federation(self.CFG)
+        self.assertEqual((r["verified"], r["rejected"]), ([7, 7], [0, 0]))
+
+    def test_insider_update_is_the_configured_attack(self):
+        honest = [{"w": torch.tensor([1.0, 2.0])}, {"w": torch.tensor([3.0, 2.0])}]
+        for attack, expected in (("large_flip", [-10.0, -10.0]), ("small_flip", [-1.0, -1.0]), ("alie", [0.5, 2.0])):
+            with self.subTest(attack=attack):
+                poison = fl_simulation.insider_update(honest, attack)["w"]
+                np.testing.assert_allclose(poison.numpy(), expected, atol=1e-6)
+
+    def test_krum_choosing_an_insider_is_counted(self):
+        def honest_mean(honest, _):
+            return {k: torch.stack([d[k] for d in honest]).mean(dim=0) for k in honest[0]}
+
+        cfg = dataclasses.replace(self.CFG, aggregator="krum", top_k_ratio=1.0, quantize_int8=False)
+        with mock.patch.object(fl_simulation, "insider_update", honest_mean):
+            r = fl_simulation.run_federation(cfg)
+        self.assertEqual((r["krum_choices"], r["insider_selected"]), (["client-6", "client-6"], 2))
+
+    def test_loud_insider_hurts_fedavg_but_not_robust_rules(self):
+        cfg = dataclasses.replace(self.CFG, num_rounds=4, alpha=100.0, top_k_ratio=1.0, insiders=2, assumed_malicious=2)
+        final = {
+            a: fl_simulation.run_federation(dataclasses.replace(cfg, aggregator=a))["accuracy"][-1]
+            for a in ("mean", "trimmed_mean", "krum")
+        }
+        self.assertGreater(final["trimmed_mean"], final["mean"] + 5)
+        self.assertGreater(final["krum"], final["mean"] + 5)
 
 
 class TestTransportOutputs(unittest.TestCase):
