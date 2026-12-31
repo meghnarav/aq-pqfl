@@ -11,7 +11,8 @@ MNIST with all 60,000 training images, 8 clients, 15 rounds, 10 seeds:
 - **Post-quantum security adds 2.1% to total traffic without compression, and 15.1% with it.** The extra is about 888 KB in both cases, so it matters more as the rest shrinks.
 - **Signatures are the cost, not key exchange.** `ML-DSA-65` signatures take 853 KB and `ML-KEM-768` 53 KB.
 - **Compression cuts total traffic by 84.4%** (43,317 to 6,770 KB). Compressing only the uplink gives 41.6%, because the model downlink then dominates.
-- **It costs a small but consistent amount of accuracy:** 0.43 ± 0.06 percentage points (paired mean ± standard error).
+- **On real IoT traffic with a 27 KB model, post-quantum security adds 14.9% uncompressed and 107% compressed.** Signatures are 50% of the compressed traffic (section 6).
+- **Compression costs a small but consistent amount of accuracy on MNIST:** 0.43 ± 0.06 percentage points (paired mean ± standard error).
 - **`K=5` is a policy choice, not an optimum.** It limits a leaked session key to five rounds of updates, and costs 1.52% more traffic than never rotating.
 
 ## 1. Main benchmark
@@ -97,12 +98,39 @@ Here 1 or 2 extra clients are registered, so their signatures are valid and all 
 | 2 | Small flip (−0.5× mean) | 93.46 ± 1.37 | 90.51 ± 3.73 | 71.81 ± 5.61 | 92.78 ± 1.15 | 88.80 ± 3.70 | 69.56 ± 1.21 |
 | 2 | A Little Is Enough | 93.94 ± 1.01 | 92.99 ± 1.31 | 79.47 ± 10.77 | 93.59 ± 1.33 | 91.84 ± 2.34 | 70.81 ± 1.13 |
 
-- **Neither defense is good enough to be the default.** Trimmed mean clearly helps only against 2 insiders sending large flips: 87.1% against 76.0% for FedAvg, or 87.1% against 66.9% with compression. Without an attack, and against the two subtler attacks, its mean accuracy is below FedAvg's.
+- **Neither defense is good enough to be the default on this data.** (On N-BaIoT, trimmed mean is: see section 6.) Trimmed mean clearly helps only against 2 insiders sending large flips: 87.1% against 76.0% for FedAvg, or 87.1% against 66.9% with compression. Without an attack, and against the two subtler attacks, its mean accuracy is below FedAvg's.
 - **Compression makes trimmed mean more expensive.** With no attack it costs 0.5 points (tolerating 1) and 1.2 (tolerating 2) on Float32 updates, but 1.3 and 3.0 on compressed ones. A likely cause is that Top-K zeroes 80% of each update, so the few clients that do send a value look like outliers.
 - **Krum never chose an insider, but loses 15 to 24 points anyway.** It keeps one update per round, and with non-IID data the same client wins at least 91% of rounds on average, so the model mostly learns that client's data.
 - **These attacks only try to lower accuracy.** Krum always picks an insider that sends the honest average, so an attacker hiding a targeted backdoor in a near-average update may do better. That is not tested here.
 
-## 6. Constrained transport
+## 6. Real IoT traffic (N-BaIoT)
+
+[N-BaIoT](https://doi.org/10.24432/C5RC8J) (Meidan et al., 2018, CC BY 4.0) is traffic from 9 commercial IoT devices, benign and under 10 attacks from the Mirai and BASHLITE (gafgyt) botnets. Each device is one client. Two of them have no Mirai traffic.
+
+[prepare_nbaiot.py](prepare_nbaiot.py) removes exact duplicate rows, trains on the first two thirds of each recording, and tests on the last third. Each seed trains on 1,000 rows per device and traffic class; the 44,500 test rows never change. The model is a 27 KB MLP over 115 features and 11 classes.
+
+![N-BaIoT benchmark](nbaiot_benchmark_results.png)
+
+9 clients, 15 rounds, 10 seeds. Traffic in KB, both directions.
+
+| Configuration | Accuracy (%) | Macro-F1 (%) | Uplink | Downlink | Key exch. | Signatures | **Total** |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Classical K=5, Float32 up, Float32 down | 71.33 ± 0.20 | 64.84 | 3,207 | 3,445 | 2 | 19 | **6,687** |
+| Post-quantum K=5, Float32 up, Float32 down | 71.33 ± 0.20 | 64.84 | 3,207 | 3,445 | 60 | 960 | **7,687** |
+| Post-quantum K=1, Float32 up, Float32 down | 71.33 ± 0.20 | 64.84 | 3,207 | 3,445 | 300 | 1,309 | **8,275** |
+| AQ-PQFL K=5, Top-K+INT8 up, Float32 down | 71.33 ± 0.06 | 64.78 | 246 | 3,442 | 60 | 960 | **4,723** |
+| Classical K=5, Top-K+INT8 up, INT8 down | 71.36 ± 0.11 | 64.85 | 246 | 656 | 2 | 19 | **937** |
+| AQ-PQFL K=5, Top-K+INT8 up, INT8 down | 71.36 ± 0.11 | 64.85 | 246 | 656 | 60 | 960 | **1,937** |
+
+- **Post-quantum overhead is far larger for a small IoT model:** 14.9% without compression and 107% with it, so post-quantum security about doubles compressed traffic. Signatures alone are 50% of it. Signing once per session instead of every message is the obvious next step.
+- **Compression costs no measurable accuracy here** and cuts post-quantum traffic by 74.8%.
+- **Accuracy is limited by a few look-alike attacks.** Benign traffic is recognized 99.8% of the time, but `gafgyt/junk` only 3% (mistaken for `gafgyt/combo`), `gafgyt/udp` 30% (mistaken for `gafgyt/tcp`), and `mirai/ack` 17% (mistaken for the Mirai UDP floods). [nbaiot_class_recall.csv](nbaiot_class_recall.csv) has every class.
+
+**Malicious insiders.** The section 5 experiment on this data ([nbaiot_robustness_summary.csv](nbaiot_robustness_summary.csv), 3 seeds) gives a different answer from MNIST. Two insiders sending large flips cut FedAvg from 71.4% to 66.0% with Float32 updates and to 68.0% with compressed ones. Trimmed mean holds 71.2% and 70.6%, and costs at most 0.1 points when there is no attack. Krum costs under 1 point instead of about 20. The other attacks barely change accuracy.
+
+The likely reason is that these clients are more alike than the MNIST ones: apart from the two devices without Mirai, sampling gives every client the same class proportions. Real traffic volumes are less even, so this is a mild case of non-IID data.
+
+## 7. Constrained transport
 
 Real round-1 client messages (packet, signature, and key-exchange ciphertext) from 4 clients, sent in 102-byte chunks over loopback CoAP/UDP and checked by SHA-256 after reassembly.
 
@@ -118,7 +146,7 @@ The post-quantum suite sends 33% more uplink than the classical suite with the s
 
 Loopback has no loss or radio airtime, so latency reflects message count and local processing, and it varies between runs. A 102-byte chunk becomes a 127-byte CoAP message. With IPv6 and UDP headers it no longer fits one 127-byte 802.15.4 frame unless 6LoWPAN compresses or fragments it.
 
-## 7. Flower integration
+## 8. Flower integration
 
 [run_flower_sim.py](run_flower_sim.py) runs the protocol through Flower's `ServerApp` and `ClientApp` (6 clients, 8 rounds, seed 42):
 
@@ -145,10 +173,10 @@ The ledger totals 10,130.74 KB and Flower's own protobuf messages 10,146.93 KB, 
 
 ## Limitations
 
-- **Malicious registered clients:** signatures do not stop them, and neither trimmed mean nor Krum is a satisfactory defense here (section 5). FedAvg stays the default. Targeted backdoors are not tested, and the attackers use the same compression as honest clients.
+- **Malicious registered clients:** signatures do not stop them, and trimmed mean helps on N-BaIoT but costs accuracy on MNIST, and Krum fails on MNIST (sections 5 and 6). FedAvg stays the default. Targeted backdoors are not tested, and the attackers use the same compression as honest clients.
 - **Server trust:** the server sees each client's update in plaintext. There is no secure aggregation or differential privacy.
 - **Simulation only:** there are no measurements on microcontrollers, real radios, or lossy links. The `127B Frames (min)` column in the CSV files is a lower bound calculated from byte counts.
-- **MNIST only:** one small image dataset and one small model, not IoT traffic.
+- **Two datasets, small models:** N-BaIoT is real IoT traffic, but its clients get equal numbers of rows per class, and its features are scaled with statistics pooled over all devices, which a deployment would have to compute securely. The ablation, rotation, impersonation, transport, and Flower results are MNIST only.
 - **Small samples:** the ablation, attack, and insider tables use 3 seeds and the rotation sweep uses 1. A seed changes the data split as well as the training.
 
 ## Project structure
@@ -159,8 +187,9 @@ The ledger totals 10,130.74 KB and Flower's own protobuf messages 10,146.93 KB, 
 - `compression.py`: Top-K, INT8, and the binary payload format.
 - `accounting.py`: `ByteLedger`, which counts traffic by component.
 - `model_and_data.py`: models, datasets, and the non-IID split.
+- `prepare_nbaiot.py`: downloads N-BaIoT and builds the sample used by `--dataset nbaiot`.
 - `plotting.py`: shared chart helpers.
-- `run_benchmark.py`, `run_ablation.py`, `run_rotation_sweep.py`, `run_attack_eval.py`, `run_robustness_eval.py`, `run_transport_eval.py`, `run_flower_sim.py`: the experiments in sections 1 to 7.
+- `run_benchmark.py`, `run_ablation.py`, `run_rotation_sweep.py`, `run_attack_eval.py`, `run_robustness_eval.py`, `run_transport_eval.py`, `run_flower_sim.py`: the experiments in sections 1 to 8.
 - `tests/test_security.py`: unit tests. `tests/test_flower_live.py`: live Flower runs, slower. [CI](.github/workflows/tests.yml) runs both in the Docker image on every pull request.
 
 ## Quickstart
@@ -178,7 +207,14 @@ python run_attack_eval.py
 python run_robustness_eval.py  # 138 runs, about 6 minutes on 10 cores
 python run_transport_eval.py
 python run_flower_sim.py
+
+# Real IoT traffic. Downloads 1.8 GB once; needs bsdtar (macOS has it, Debian: libarchive-tools)
+python prepare_nbaiot.py
+python run_benchmark.py --dataset nbaiot        # about 5 minutes
+python run_robustness_eval.py --dataset nbaiot  # about 13 minutes
 ```
+
+Results for other datasets go to their own files, such as `nbaiot_benchmark_summary.csv`.
 
 Accuracy and byte counts are reproducible for a given seed on the same machine. Add `--train-samples 8000` for a quicker run on a class-balanced subset.
 

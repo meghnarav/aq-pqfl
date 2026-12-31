@@ -1,0 +1,12 @@
+Class,"Classical K=5, Float32 up, Float32 down","Post-quantum K=5, Float32 up, Float32 down","Post-quantum K=1, Float32 up, Float32 down","AQ-PQFL K=5, Top-K+INT8 up, Float32 down","Classical K=5, Top-K+INT8 up, INT8 down","AQ-PQFL K=5, Top-K+INT8 up, INT8 down"
+benign,99.83,99.83,99.83,99.82,99.82,99.82
+gafgyt/combo,99.66,99.66,99.66,99.6,99.6,99.6
+gafgyt/junk,3.31,3.31,3.31,3.28,3.28,3.28
+gafgyt/scan,99.87,99.87,99.87,99.88,99.88,99.88
+gafgyt/tcp,69.87,69.87,69.87,69.87,59.89,59.89
+gafgyt/udp,29.97,29.97,29.97,29.97,39.96,39.96
+mirai/ack,16.67,16.67,16.67,15.9,16.51,16.51
+mirai/scan,99.91,99.91,99.91,99.92,99.92,99.92
+mirai/syn,99.97,99.97,99.97,99.98,99.98,99.98
+mirai/udp,85.92,85.92,85.92,86.97,86.68,86.68
+mirai/udpplain,86.82,86.82,86.82,86.79,86.8,86.8

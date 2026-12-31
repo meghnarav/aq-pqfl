@@ -31,7 +31,8 @@ import numpy as np
 
 from compression import FRAME_PAYLOAD_BYTES as CHUNK_PAYLOAD
 from fl_protocol import CLASSICAL, POST_QUANTUM
-from fl_simulation import FederationConfig, run_federation
+from fl_simulation import FederationConfig, output_path, run_federation
+from model_and_data import DATASETS
 from plotting import save
 
 
@@ -307,7 +308,7 @@ def run_mqtt_benchmark(
 
 def parse_args():
     parser = argparse.ArgumentParser(description="AQ-PQFL Constrained Transport Benchmark")
-    parser.add_argument("--dataset", type=str, default="mnist", choices=["mnist", "synthetic"])
+    parser.add_argument("--dataset", type=str, default="mnist", choices=DATASETS)
     parser.add_argument("--alpha", type=float, default=0.5)
     parser.add_argument("--clients", type=int, default=4)
     parser.add_argument("--top-k", type=float, default=0.20)
@@ -344,7 +345,7 @@ def main():
 
     # Separate files, so an MQTT run never replaces the published CoAP results.
     prefix = "transport_mqtt" if mosquitto_up else "transport"
-    csv_path, png_path = f"{prefix}_summary.csv", f"{prefix}_results.png"
+    csv_path, png_path = (output_path(args.dataset, f"{prefix}_{n}") for n in ("summary.csv", "results.png"))
     with open(csv_path, "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow([

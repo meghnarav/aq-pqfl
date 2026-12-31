@@ -3,6 +3,7 @@ Lightweight Edge IoT & MNIST Models with Non-IID Dirichlet Federated Dataset Par
 """
 
 from functools import lru_cache
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -10,9 +11,18 @@ import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
 from torchvision import datasets
 
+from prepare_nbaiot import CLASSES as NBAIOT_CLASSES
+
+DATASETS = ("mnist", "nbaiot", "synthetic")
+
+
+def default_clients(dataset: str) -> int:
+    """N-BaIoT has exactly one client for each of its 9 devices."""
+    return 9 if dataset == "nbaiot" else 8
+
 
 class EdgeIoTClassifier(nn.Module):
-    """Compact MLP sized for microcontroller / edge gateway deployment (< 25 KB weights)."""
+    """Compact MLP sized for edge devices: 9 KB of float32 weights for synthetic data, 27 KB for N-BaIoT."""
 
     def __init__(self, input_dim: int = 20, num_classes: int = 4):
         super().__init__()
@@ -141,7 +151,7 @@ def summarize_client_distributions(
 
 def print_distribution_summary(
     dataset_name: str,
-    alpha: float,
+    split: str,
     counts: np.ndarray,
     stats: dict,
     test_samples: int,
@@ -149,7 +159,7 @@ def print_distribution_summary(
     """Prints a readable per-client label distribution table and heterogeneity metrics."""
     num_clients, num_classes = counts.shape
     print(
-        f"\nDataset: {dataset_name.upper()} | Non-IID Dirichlet alpha={alpha} | "
+        f"\nDataset: {dataset_name.upper()} | Split: {split} | "
         f"Train samples={stats['total_train_samples']} | Test samples={test_samples}"
     )
     print(
@@ -278,6 +288,57 @@ def create_non_iid_iot_datasets(
     return client_loaders, test_loader, counts, stats, len(y_test)
 
 
+@lru_cache(maxsize=1)
+def _load_nbaiot(sample_dir: str) -> dict[str, np.ndarray]:
+    path = Path(sample_dir) / "sample.npz"
+    if not path.exists():
+        raise FileNotFoundError(f"{path} not found. Run `python prepare_nbaiot.py` first (downloads 1.8 GB).")
+    with np.load(path) as data:
+        return dict(data)
+
+
+def create_nbaiot_datasets(
+    num_clients: int = 9,
+    samples_per_group: int = 1000,
+    max_train_samples: int | None = None,
+    batch_size: int = 32,
+    sample_dir: str = "data/nbaiot",
+    seed: int = 42,
+):
+    """
+    Real IoT botnet traffic from `prepare_nbaiot.py`, with one client per physical device, so
+    the differences between clients are not simulated. `seed` picks `samples_per_group`
+    training rows per device and class; the later-in-time test rows are always the same.
+    Features are standardized with training statistics pooled over all devices.
+    """
+    data = _load_nbaiot(sample_dir)
+    devices = np.unique(data["train_device"])
+    if num_clients != len(devices):
+        raise ValueError(f"N-BaIoT has one client per device: use {len(devices)} clients, not {num_clients}")
+    num_classes = int(data["train_y"].max()) + 1
+    groups = [
+        (d, np.flatnonzero((data["train_device"] == d) & (data["train_y"] == c)))
+        for d in devices for c in range(num_classes)
+    ]
+    groups = [(d, idx) for d, idx in groups if len(idx)]
+    if max_train_samples is not None:
+        samples_per_group = min(samples_per_group, max(1, max_train_samples // len(groups)))
+    rng = np.random.default_rng(seed)
+    picks = [(d, rng.choice(idx, min(samples_per_group, len(idx)), replace=False)) for d, idx in groups]
+    partitions = [np.concatenate([idx for owner, idx in picks if owner == d]) for d in devices]
+
+    chosen = data["train_x"][np.concatenate(partitions)].astype(np.float64)
+    mean, std = chosen.mean(axis=0), np.maximum(chosen.std(axis=0), 1e-6)
+
+    def tensors(x, y):
+        return torch.from_numpy(((x - mean) / std).astype(np.float32)), torch.from_numpy(y).long()
+
+    client_loaders = [_client_loader(*tensors(data["train_x"][p], data["train_y"][p]), batch_size) for p in partitions]
+    test_loader = DataLoader(TensorDataset(*tensors(data["test_x"], data["test_y"])), batch_size=1000)
+    counts, stats = summarize_client_distributions([data["train_y"][p] for p in partitions], num_classes=num_classes)
+    return client_loaders, test_loader, counts, stats, len(data["test_y"])
+
+
 def load_federated_dataset(
     dataset: str = "mnist",
     num_clients: int = 8,
@@ -292,6 +353,8 @@ def load_federated_dataset(
         )
         return {
             "name": "mnist",
+            "split": f"Dirichlet α={alpha}",
+            "class_names": [str(c) for c in range(10)],
             "model_fn": lambda: MNISTClassifier(num_classes=10),
             "client_loaders": client_loaders,
             "test_loader": test_loader,
@@ -307,6 +370,8 @@ def load_federated_dataset(
         )
         return {
             "name": "synthetic",
+            "split": f"Dirichlet α={alpha}",
+            "class_names": [str(c) for c in range(4)],
             "model_fn": EdgeIoTClassifier,
             "client_loaders": client_loaders,
             "test_loader": test_loader,
@@ -316,4 +381,21 @@ def load_federated_dataset(
             "local_epochs": 2,
             "lr": 0.03,
         }
-    raise ValueError(f"Unsupported dataset: {dataset}. Choose from 'mnist' or 'synthetic'.")
+    if dataset == "nbaiot":
+        client_loaders, test_loader, counts, stats, test_samples = create_nbaiot_datasets(
+            num_clients=num_clients, seed=seed, max_train_samples=max_train_samples
+        )
+        return {
+            "name": "nbaiot",
+            "split": "one client per device",
+            "class_names": NBAIOT_CLASSES,
+            "model_fn": lambda: EdgeIoTClassifier(input_dim=115, num_classes=len(NBAIOT_CLASSES)),
+            "client_loaders": client_loaders,
+            "test_loader": test_loader,
+            "counts": counts,
+            "stats": stats,
+            "test_samples": test_samples,
+            "local_epochs": 1,
+            "lr": 0.05,
+        }
+    raise ValueError(f"Unsupported dataset: {dataset}. Choose from {', '.join(DATASETS)}.")

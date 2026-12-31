@@ -1,0 +1,49 @@
+Insiders,Uplink,Aggregation,Attack,Seeds,Accuracy Mean (%),Accuracy SD (%),Worst Seed (%),vs FedAvg Without Attack (pp),Rejected Updates,Clipped Updates,Rounds Krum Chose an Insider (%),Rounds Won by Krum's Top Client (%),Skipped Rounds
+1,Float32,FedAvg,none,3,71.4,0.03,71.38,0.0,0,0,,,0
+1,Float32,FedAvg,large_flip,3,70.98,0.12,70.84,-0.42,0,9,,,0
+1,Float32,FedAvg,small_flip,3,71.33,0.02,71.31,-0.07,0,0,,,0
+1,Float32,FedAvg,alie,3,71.33,0.01,71.32,-0.07,0,0,,,0
+1,Float32,Trimmed mean,none,3,71.33,0.01,71.32,-0.07,0,0,,,0
+1,Float32,Trimmed mean,large_flip,3,71.29,0.06,71.22,-0.11,0,6,,,0
+1,Float32,Trimmed mean,small_flip,3,71.31,0.03,71.27,-0.09,0,0,,,0
+1,Float32,Trimmed mean,alie,3,71.3,0.06,71.24,-0.1,0,0,,,0
+1,Float32,Krum,none,3,70.61,0.37,70.2,-0.79,0,0,,91.1,0
+1,Float32,Krum,large_flip,3,70.62,0.37,70.2,-0.78,0,6,0.0,91.1,0
+1,Float32,Krum,small_flip,3,70.62,0.37,70.2,-0.78,0,0,0.0,91.1,0
+1,Float32,Krum,alie,3,70.65,0.48,70.2,-0.75,0,0,0.0,91.1,0
+1,Top-K+INT8,FedAvg,none,3,71.35,0.02,71.34,0.0,0,0,,,0
+1,Top-K+INT8,FedAvg,large_flip,3,70.66,0.09,70.58,-0.69,0,11,,,0
+1,Top-K+INT8,FedAvg,small_flip,3,71.3,0.03,71.27,-0.05,0,0,,,0
+1,Top-K+INT8,FedAvg,alie,3,71.32,0.03,71.3,-0.03,0,0,,,0
+1,Top-K+INT8,Trimmed mean,none,3,71.31,0.06,71.25,-0.04,0,0,,,0
+1,Top-K+INT8,Trimmed mean,large_flip,3,71.21,0.09,71.11,-0.14,0,8,,,0
+1,Top-K+INT8,Trimmed mean,small_flip,3,71.24,0.08,71.15,-0.12,0,0,,,0
+1,Top-K+INT8,Trimmed mean,alie,3,71.35,0.05,71.3,0.0,0,0,,,0
+1,Top-K+INT8,Krum,none,3,71.01,0.12,70.89,-0.34,0,0,,80.0,0
+1,Top-K+INT8,Krum,large_flip,3,70.99,0.53,70.52,-0.36,0,6,0.0,86.7,0
+1,Top-K+INT8,Krum,small_flip,3,70.99,0.53,70.52,-0.36,0,0,0.0,86.7,0
+1,Top-K+INT8,Krum,alie,3,70.79,0.29,70.59,-0.56,0,0,0.0,88.9,0
+2,Float32,FedAvg,none,3,71.4,0.03,71.38,0.0,0,0,,,0
+2,Float32,FedAvg,large_flip,3,66.03,2.17,63.97,-5.37,0,90,,,0
+2,Float32,FedAvg,small_flip,3,71.29,0.05,71.23,-0.11,0,0,,,0
+2,Float32,FedAvg,alie,3,71.28,0.05,71.23,-0.12,0,0,,,0
+2,Float32,Trimmed mean,none,3,71.3,0.03,71.26,-0.1,0,0,,,0
+2,Float32,Trimmed mean,large_flip,3,71.23,0.17,71.03,-0.17,0,12,,,0
+2,Float32,Trimmed mean,small_flip,3,71.3,0.08,71.24,-0.1,0,0,,,0
+2,Float32,Trimmed mean,alie,3,71.22,0.5,70.89,-0.18,0,0,,,0
+2,Float32,Krum,none,3,70.44,0.41,70.2,-0.96,0,0,,91.1,0
+2,Float32,Krum,large_flip,3,70.62,0.37,70.2,-0.78,0,12,0.0,91.1,0
+2,Float32,Krum,small_flip,3,70.62,0.37,70.2,-0.78,0,0,0.0,91.1,0
+2,Float32,Krum,alie,3,70.65,0.48,70.2,-0.75,0,0,0.0,91.1,0
+2,Top-K+INT8,FedAvg,none,3,71.35,0.02,71.34,0.0,0,0,,,0
+2,Top-K+INT8,FedAvg,large_flip,3,68.0,1.58,66.22,-3.35,0,90,,,0
+2,Top-K+INT8,FedAvg,small_flip,3,71.25,0.08,71.17,-0.1,0,0,,,0
+2,Top-K+INT8,FedAvg,alie,3,71.33,0.04,71.3,-0.03,0,0,,,0
+2,Top-K+INT8,Trimmed mean,none,3,71.25,0.11,71.13,-0.1,0,0,,,0
+2,Top-K+INT8,Trimmed mean,large_flip,3,70.62,0.51,70.04,-0.73,0,16,,,0
+2,Top-K+INT8,Trimmed mean,small_flip,3,70.72,0.65,70.05,-0.63,0,0,,,0
+2,Top-K+INT8,Trimmed mean,alie,3,72.03,0.64,71.35,0.68,0,0,,,0
+2,Top-K+INT8,Krum,none,3,70.61,0.34,70.25,-0.74,0,0,,84.4,0
+2,Top-K+INT8,Krum,large_flip,3,70.99,0.53,70.52,-0.36,0,12,0.0,86.7,0
+2,Top-K+INT8,Krum,small_flip,3,71.04,0.53,70.52,-0.32,0,0,0.0,91.1,0
+2,Top-K+INT8,Krum,alie,3,70.79,0.29,70.59,-0.56,0,0,0.0,88.9,0

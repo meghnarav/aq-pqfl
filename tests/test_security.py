@@ -7,7 +7,8 @@ Security and protocol regression tests:
      public-key registry, key epochs, dropout recovery, INT8 downlink, and byte accounting.
   4. Reproducible in-process training runs (`fl_simulation.py`).
   5. Robust aggregation against registered clients that turn malicious.
-  6. Transport results are kept per transport (`run_transport_eval.py`).
+  6. N-BaIoT preparation without train/test leakage, and one client per device.
+  7. Transport results are kept per transport (`run_transport_eval.py`).
 """
 
 import ast
@@ -34,7 +35,9 @@ from flwr.common import RecordDict
 import compression
 import fl_protocol
 import fl_simulation
+import model_and_data
 import pqc_crypto
+import prepare_nbaiot
 import run_flower_sim
 import run_transport_eval
 
@@ -952,6 +955,101 @@ class TestRobustAggregation(unittest.TestCase):
         }
         self.assertGreater(final["trimmed_mean"], final["mean"] + 5)
         self.assertGreater(final["krum"], final["mean"] + 5)
+
+
+class TestNBaIoT(unittest.TestCase):
+    DEVICES, CLASSES = 9, 11
+
+    @staticmethod
+    def _csv(values) -> bytes:
+        header = ",".join(f"f{i}" for i in range(prepare_nbaiot.NUM_FEATURES))
+        rows = [",".join([str(v)] * prepare_nbaiot.NUM_FEATURES) for v in values]
+        return "\r\n".join([header, *rows, ""]).encode()
+
+    def _write_sample(self, folder: str, per_group: int = 6) -> None:
+        """Small sample in the prepared format. Device 0 has only benign traffic."""
+        rng = np.random.default_rng(0)
+        arrays = {}
+        for split in ("train", "test"):
+            device, label = np.array([
+                (d, c) for d in range(self.DEVICES) for c in range(1 if d == 0 else self.CLASSES)
+                for _ in range(per_group)
+            ]).T
+            # Test features are shifted, so scaling with test statistics would be visible.
+            x = rng.normal(100.0 if split == "test" else 5.0, 2.0, (len(label), prepare_nbaiot.NUM_FEATURES))
+            arrays |= {f"{split}_x": x.astype(np.float32), f"{split}_y": label, f"{split}_device": device}
+        np.savez(Path(folder) / "sample.npz", **arrays)
+
+    def test_split_is_chronological_and_shares_no_rows(self):
+        # 0..29 in time order, where the last rows repeat early ones.
+        train, test = prepare_nbaiot.split_rows(self._csv([*range(30), 0, 1, 2, 29]), 100, 100)
+        np.testing.assert_allclose(np.expm1(train[:, 0]), range(20), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(np.expm1(test[:, 0]), range(20, 30), rtol=1e-5)
+
+    def test_sampling_spans_the_whole_period(self):
+        train, test = prepare_nbaiot.split_rows(self._csv(range(300)), 10, 5)
+        self.assertEqual((len(train), len(test)), (10, 5))
+        np.testing.assert_allclose(np.expm1(train[[0, -1], 0]), [0, 199], rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(np.expm1(test[[0, -1], 0]), [200, 299], rtol=1e-4)
+
+    def test_huge_and_negative_values_stay_finite_and_ordered(self):
+        train, _ = prepare_nbaiot.split_rows(self._csv([-1e5, 0, 1, 1e18, 5, 6]), 10, 10)
+        self.assertTrue(np.isfinite(train).all())
+        self.assertEqual(train[:, 0].tolist(), sorted(train[:, 0].tolist()))
+
+    def test_malformed_csv_is_refused(self):
+        with self.assertRaises(ValueError):
+            prepare_nbaiot.split_rows(b"a,b\n1,2\n3,4\n", 1, 1)
+
+    def test_each_client_is_one_device(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write_sample(tmp)
+            loaders, test_loader, counts, _, n_test = model_and_data.create_nbaiot_datasets(
+                num_clients=9, samples_per_group=4, sample_dir=tmp
+            )
+            self.assertEqual(counts[0].tolist(), [4] + [0] * 10)
+            self.assertEqual(counts[1:].tolist(), [[4] * 11] * 8)
+            self.assertEqual([len(loader.dataset) for loader in loaders], [4] + [44] * 8)
+            self.assertEqual(n_test, 6 * (1 + 8 * 11))
+            with self.assertRaisesRegex(ValueError, "9"):
+                model_and_data.create_nbaiot_datasets(num_clients=8, sample_dir=tmp)
+
+    def test_scaling_uses_training_rows_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write_sample(tmp)
+            loaders, test_loader, *_ = model_and_data.create_nbaiot_datasets(num_clients=9, sample_dir=tmp)
+            train = torch.cat([loader.dataset.tensors[0] for loader in loaders])
+            self.assertAlmostEqual(float(train.mean()), 0.0, places=3)
+            self.assertAlmostEqual(float(train.std()), 1.0, places=2)
+            self.assertGreater(float(test_loader.dataset.tensors[0].mean()), 20)
+
+    def test_seed_changes_the_training_sample_but_not_the_test_set(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write_sample(tmp)
+            a, b, c = (
+                model_and_data.create_nbaiot_datasets(num_clients=9, samples_per_group=3, seed=s, sample_dir=tmp)
+                for s in (1, 1, 2)
+            )
+            first = [d[0][1].dataset.tensors[0] for d in (a, b, c)]
+            self.assertTrue(torch.equal(first[0], first[1]))
+            self.assertFalse(torch.equal(first[0], first[2]))
+            # Same test rows; only the scaling learned from the training sample differs.
+            x, z = (d[1].dataset.tensors[0].double() for d in (a, c))
+            x, z = ((t - t.mean(dim=0)) / t.std(dim=0) for t in (x, z))
+            self.assertLess(float((x - z).abs().max()), 1e-3)
+
+    def test_missing_data_says_how_to_get_it(self):
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(FileNotFoundError, "prepare_nbaiot.py"):
+            model_and_data.create_nbaiot_datasets(num_clients=9, sample_dir=tmp)
+
+    def test_macro_f1_exposes_an_ignored_class(self):
+        # 90 of class 0 all right, 10 of class 1 all predicted as class 0.
+        confusion = np.array([[90, 0], [10, 0]])
+        self.assertAlmostEqual(fl_simulation.macro_f1(confusion), 100 * (180 / 190) / 2)
+
+    def test_other_datasets_do_not_overwrite_mnist_results(self):
+        self.assertEqual(fl_simulation.output_path("mnist", "benchmark_summary.csv"), "benchmark_summary.csv")
+        self.assertEqual(fl_simulation.output_path("nbaiot", "benchmark_summary.csv"), "nbaiot_benchmark_summary.csv")
 
 
 class TestTransportOutputs(unittest.TestCase):

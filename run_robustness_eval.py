@@ -2,7 +2,7 @@
 Malicious insider: registered clients that turn hostile, so their signatures are valid.
 
 Compares uniform FedAvg, trimmed mean, and Krum, all after the same signature checks and L2
-clipping, with 8 honest clients plus 1 or 2 insiders. Attacks are in
+clipping, with 8 honest clients (9 for N-BaIoT) plus 1 or 2 insiders. Attacks are in
 `fl_simulation.insider_update`; the attacker sees every honest update of the round and
 encodes its own like everyone else. The defenses are told the true number of insiders,
 which is their best case. "none" has no insiders but keeps the defense on, so it shows what
@@ -19,8 +19,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from fl_protocol import min_updates
-from fl_simulation import FederationConfig, mean_sd, parse_seeds, run_many
-from model_and_data import load_federated_dataset
+from fl_simulation import FederationConfig, mean_sd, output_path, parse_seeds, run_many
+from model_and_data import DATASETS, default_clients, load_federated_dataset
 from plotting import save
 
 AGGREGATORS = [("mean", "FedAvg", "#64748b"), ("trimmed_mean", "Trimmed mean", "#0d9488"), ("krum", "Krum", "#f59e0b")]
@@ -33,15 +33,17 @@ ATTACKS = ["none", "large_flip", "small_flip", "alie"]
 
 def parse_args():
     parser = argparse.ArgumentParser(description="AQ-PQFL malicious insider evaluation")
-    parser.add_argument("--dataset", default="mnist", choices=["mnist", "synthetic"])
+    parser.add_argument("--dataset", default="mnist", choices=DATASETS)
     parser.add_argument("--alpha", type=float, default=0.5)
     parser.add_argument("--rounds", type=int, default=15)
-    parser.add_argument("--clients", type=int, default=8, help="Honest clients")
+    parser.add_argument("--clients", type=int, default=None, help="Honest clients (default: 8, or 9 for nbaiot)")
     parser.add_argument("--insiders", default="1,2", help="Comma-separated numbers of insiders")
     parser.add_argument("--seeds", default="42,123,2026")
     parser.add_argument("--train-samples", type=int, default=None, help="MNIST subset size (default: all 60,000)")
     parser.add_argument("--workers", type=int, default=None)
-    return parser.parse_args()
+    args = parser.parse_args()
+    args.clients = args.clients or default_clients(args.dataset)
+    return args
 
 
 def main():
@@ -97,7 +99,7 @@ def main():
             "skipped": sum(r["skipped_rounds"] for r in runs),
         })
 
-    with open("robustness_summary.csv", "w", newline="") as f:
+    with open(output_path(args.dataset, "robustness_summary.csv"), "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow([
             "Insiders", "Uplink", "Aggregation", "Attack", "Seeds", "Accuracy Mean (%)", "Accuracy SD (%)",
@@ -141,8 +143,8 @@ def main():
     handles, labels = axes[0][0].get_legend_handles_labels()
     fig.legend(handles, labels, loc="lower center", ncol=3, bbox_to_anchor=(0.5, -0.04))
     fig.suptitle(f"Registered clients sending poisoned updates: {args.dataset.upper()}, {args.clients} honest clients, {len(seeds)} seeds")
-    save(fig, "robustness_results.png")
-    print("Saved robustness_summary.csv and robustness_results.png")
+    save(fig, output_path(args.dataset, "robustness_results.png"))
+    print("Saved " + ", ".join(output_path(args.dataset, n) for n in ("robustness_summary.csv", "robustness_results.png")))
 
 
 if __name__ == "__main__":

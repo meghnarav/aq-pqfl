@@ -98,19 +98,36 @@ def insider_update(honest: list[dict], attack: str) -> dict:
     raise ValueError(f"Unknown insider attack: {attack}")
 
 
-def evaluate_global(model, test_loader) -> float:
+def output_path(dataset: str, name: str) -> str:
+    """Result file for a dataset. Only MNIST uses the plain name, so others never replace it."""
+    return name if dataset == "mnist" else f"{dataset}_{name}"
+
+
+def confusion_matrix(model, test_loader) -> np.ndarray:
+    """Test-set counts, with true classes as rows and predicted classes as columns."""
     model.eval()
-    correct, total = 0, 0
     with torch.no_grad():
-        for bx, by in test_loader:
-            correct += (model(bx).argmax(dim=1) == by).sum().item()
-            total += by.size(0)
-    return (correct / total) * 100.0
+        pairs = [(by, model(bx)) for bx, by in test_loader]
+    truth, scores = (torch.cat(t) for t in zip(*pairs))
+    n = scores.shape[1]
+    return torch.bincount(truth * n + scores.argmax(dim=1), minlength=n * n).reshape(n, n).numpy()
+
+
+def macro_f1(confusion: np.ndarray) -> float:
+    """Mean F1 (%) over classes, so a rare class counts as much as a common one."""
+    predicted_and_true = confusion.sum(axis=0) + confusion.sum(axis=1)
+    return float(np.mean(200.0 * np.diag(confusion) / np.maximum(predicted_and_true, 1)))
+
+
+def evaluate_global(model, test_loader) -> float:
+    """Test accuracy (%)."""
+    confusion = confusion_matrix(model, test_loader)
+    return float(np.trace(confusion) / confusion.sum() * 100.0)
 
 
 def run_federation(cfg: FederationConfig, on_replies: Callable[[int, dict], None] | None = None) -> dict:
     """
-    Runs one experiment. Returns per-round lists (`accuracy`, `verified`, `rejected`,
+    Runs one experiment. Returns per-round lists (`accuracy`, `macro_f1`, `verified`, `rejected`,
     `handshakes`, `clipped`), all accepted `update_norms`, the total `ledger`, and `frames`.
     `krum_choices` lists the client Krum chose each round, `insider_selected` counts how
     often that was an insider, and `skipped_rounds` counts rounds with too few updates to aggregate safely.
@@ -160,7 +177,7 @@ def run_federation(cfg: FederationConfig, on_replies: Callable[[int, dict], None
         # Impersonate a registered client if identities are checked, otherwise just join.
         rogue_id = "client-0" if authenticated else "rogue"
 
-    history: dict = {k: [] for k in ("accuracy", "verified", "rejected", "handshakes", "clipped", "update_norms")}
+    history: dict = {k: [] for k in ("accuracy", "macro_f1", "verified", "rejected", "handshakes", "clipped", "update_norms")}
     history["krum_choices"] = []
     total, frames = ByteLedger(), 0
     for rnd in range(1, cfg.num_rounds + 1):
@@ -201,7 +218,9 @@ def run_federation(cfg: FederationConfig, on_replies: Callable[[int, dict], None
             history["krum_choices"].append(stats["verified_cids"][server.krum_selected])
         model.load_state_dict(weights)
 
-        history["accuracy"].append(round(evaluate_global(model, data["test_loader"]), 2))
+        confusion = confusion_matrix(model, data["test_loader"])
+        history["accuracy"].append(round(float(np.trace(confusion) / confusion.sum() * 100.0), 2))
+        history["macro_f1"].append(round(macro_f1(confusion), 2))
         for k in ("verified", "rejected", "handshakes", "clipped"):
             history[k].append(stats[k])
         history["update_norms"].extend(stats["update_norms"])
@@ -210,6 +229,7 @@ def run_federation(cfg: FederationConfig, on_replies: Callable[[int, dict], None
 
     history["ledger"] = total
     history["frames"] = frames
+    history["confusion"] = confusion
     history["skipped_rounds"] = server.skipped_rounds
     history["insider_selected"] = sum(c in insider_ids for c in history["krum_choices"])
     return history
